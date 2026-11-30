@@ -10,11 +10,14 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1152,6 +1155,164 @@ def test_real_open_descriptors_distinguish_readers_writers_and_cwd(native_eviden
         child.stdout.close()
 
 
+# process_idle decides from this one observation of every process's pid,
+# parent, start time and command. ps lists itself in it, and every other
+# process_idle probe running then. Each probe runs ps under a name giving the
+# pid of the process that started it.
+def probe_argv(starter: int) -> list[str]:
+    """The argv of the probe a process_idle call in process `starter` runs ps with."""
+    return [f"rcx-process-idle-probe-{starter}", "-A", "-ww", "-o", "pid=,ppid=,lstart=,command="]
+
+
+# This process's probe. The decision reads a row showing exactly the probe argv
+# that names its own parent as the probe every call always ran, and every other
+# row as ps rendered it.
+PROCESS_PROBE = probe_argv(os.getpid())
+DECISION_PROBE_TEXT = "ps -A -ww -o pid=,command="
+EMULATED_PROBE_PID = 31337
+
+
+def read_before(row: dict) -> str:
+    """What the decision probe showed for an observed row: a probe showed DECISION_PROBE_TEXT."""
+    return DECISION_PROBE_TEXT if row["command"] == " ".join(probe_argv(row["ppid"])) else row["command"]
+
+
+def rendered_observation(entries) -> bytes:
+    """An observation of entries, rendered as macOS ps renders the probe's columns.
+
+    Entries are (pid, ppid, lstart, command), or a str row emitted verbatim.
+    """
+    lines = []
+    for entry in entries:
+        if isinstance(entry, str):
+            lines.append(os.fsencode(entry))
+        else:
+            pid, ppid, started, command = entry
+            lines.append(os.fsencode(f"{pid:>5} {ppid:>5} {started:<28} {command}"))
+    return b"".join(line + b"\n" for line in lines)
+
+
+def observed_rows(stdout: bytes) -> dict:
+    """A real probe observation, read independently: each process's row by pid.
+
+    Every line is one process's pid, parent, start time and command columns.
+    """
+    lines = stdout.split(b"\n")
+    assert lines and lines.pop() == b""
+    rows = {}
+    for line in lines:
+        fields = os.fsdecode(line).strip().split(None, 7)
+        assert len(fields) == 8, fields
+        rows[int(fields[0])] = dict(pid=int(fields[0]), ppid=int(fields[1]), started=" ".join(fields[2:7]),
+                                    command=fields[7])
+    return rows
+
+
+def caller_only_observation() -> bytes:
+    """process_idle's observation of a host on which only its caller runs."""
+    return rendered_observation([(os.getpid(), 1, "Sat Nov 28 02:00:00 2026", "test")])
+
+
+class AnsweredProbe:
+    """process_idle's ps probe, answered by a script instead of the host."""
+
+    def __init__(self, answer, record, pid):
+        self.args, self.pid, self.returncode = list(PROCESS_PROBE), pid, None
+        self.answer, self.record = answer, record
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def communicate(self, timeout=None):
+        self.record(timeout)
+        self.returncode, stdout, stderr = self.answer()
+        return stdout, stderr
+
+    def kill(self):
+        pass  # Nothing was started.
+
+
+def answer_probe(monkeypatch, answer, calls=None, *, pid=EMULATED_PROBE_PID):
+    """Answer process_idle's ps probe with answer(); start every other process for real.
+
+    answer() returns (returncode, stdout, stderr). The answered probe has PID
+    pid. Each probe's Popen arguments and communicate timeout go to calls.
+    """
+    real_popen = subprocess.Popen
+
+    def popen(args, *positional, **kwargs):
+        if args != PROCESS_PROBE:
+            return real_popen(args, *positional, **kwargs)
+        assert not positional, positional
+
+        def record(timeout):
+            if calls is not None:
+                calls.append(dict(kwargs, command=list(args), timeout=timeout))
+        return AnsweredProbe(answer, record, pid)
+
+    monkeypatch.setattr(apply.subprocess, "Popen", popen)
+
+
+def emulate_ps(monkeypatch, table, calls):
+    """Answer process_idle's probe over `table`, rendering its columns as macOS does.
+
+    Entries are as rendered_observation takes them. The probe also lists its
+    own invocation, a child of the caller under the probe's own PID, as the
+    real one does. Only that probe and lsof are answered; lsof finds nothing
+    open, and the probe never runs through subprocess.run.
+    """
+    def observe():
+        return 0, rendered_observation([*table, (EMULATED_PROBE_PID, os.getpid(), "Sat Nov 28 02:00:00 2026",
+                                                 " ".join(PROCESS_PROBE))]), b""
+
+    def run(command, **kwargs):
+        calls.append(dict(kwargs, command=command))
+        assert command[0] == "lsof", command
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+
+    answer_probe(monkeypatch, observe, calls)
+    monkeypatch.setattr(apply.subprocess, "run", run)
+
+
+def record_real_probe(monkeypatch, observations, *, after=None, started=None):
+    """Run process_idle's probe for real, keeping its PID and whole observation.
+
+    started(pid), if given, runs as soon as the probe has started; after(), as
+    soon as its observation is complete.
+    """
+    real_popen = subprocess.Popen
+
+    class RecordedProbe(real_popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if started is not None:
+                started(self.pid)
+
+        def communicate(self, *args, **kwargs):
+            stdout, stderr = super().communicate(*args, **kwargs)
+            observations.append(dict(command=list(self.args), pid=self.pid, stdout=stdout))
+            if after is not None:
+                after()
+            return stdout, stderr
+
+    def popen(args, *positional, **kwargs):
+        return (RecordedProbe if args == PROCESS_PROBE else real_popen)(args, *positional, **kwargs)
+
+    monkeypatch.setattr(apply.subprocess, "Popen", popen)
+
+
+def _observed_process(pid):
+    """Independent OS identity in the C time format the hold diagnostic records."""
+    fields = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "pid=,ppid=,lstart=,command="],
+        capture_output=True, text=True, check=True, timeout=10,
+        env=os.environ | {"LC_ALL": "C"}).stdout.strip().split(None, 7)
+    assert len(fields) == 8 and int(fields[0]) == pid, fields
+    return dict(pid=pid, ppid=int(fields[1]), started=" ".join(fields[2:7]), command=fields[7])
+
+
 @pytest.mark.parametrize("returncode", (0, 1))
 @pytest.mark.parametrize("shape,allowed", (
     ("complete_reader", True), ("complete_readers", True),
@@ -1206,11 +1367,10 @@ def test_indexing_exception_requires_complete_lsof_records(native_evidence, monk
     stdout = output[shape]
 
     def probe(command, **kwargs):
-        if command == ["ps", "-A", "-ww", "-o", "pid=,command="]:
-            return SimpleNamespace(returncode=0, stdout=f"{os.getpid()} test\n".encode(), stderr=b"")
         assert command == ["lsof", "-nP", "+D", str(target), "-FpcfatDin"]
         return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=b"")
 
+    answer_probe(monkeypatch, lambda: (0, caller_only_observation(), b""))
     monkeypatch.setattr(apply.subprocess, "run", probe)
     monkeypatch.setattr(apply, "_indexer_executable", lambda pid: pid in {12345, 23456})
     ident = dict(path=str(target), git_dir=None, branch="")
@@ -1254,11 +1414,10 @@ def test_lsof_requires_clear_fresh_evidence_and_retains_diagnostics(native_evide
 
     def probe(command, **kwargs):
         calls.append(command)
-        if command[0] == "ps":
-            return SimpleNamespace(returncode=0, stdout=f"{os.getpid()} test\n".encode(), stderr=b"")
         assert command == ["lsof", "-nP", "+D", str(target), "-FpcfatDin"]
         return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
+    answer_probe(monkeypatch, lambda: (0, caller_only_observation(), b""))
     monkeypatch.setattr(apply.subprocess, "run", probe)
     if (returncode, stdout, stderr) == (1, b"", b""):
         diagnostic = apply.process_idle(ident)
@@ -1275,15 +1434,1062 @@ def test_lsof_timeout_retains_partial_evidence(native_evidence, monkeypatch):
     target, _ = native_evidence
 
     def probe(command, **kwargs):
-        if command[0] == "ps":
-            return SimpleNamespace(returncode=0, stdout=f"{os.getpid()} test\n".encode(), stderr=b"")
+        assert command[0] == "lsof", command
         raise subprocess.TimeoutExpired(command, 30, output=b"p123", stderr=b"unresolved")
 
+    answer_probe(monkeypatch, lambda: (0, caller_only_observation(), b""))
     monkeypatch.setattr(apply.subprocess, "run", probe)
     with pytest.raises(apply.Hold, match="uncertain lsof") as raised:
         apply.process_idle(dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/fixture"))
     assert raised.value.diagnostic["returncode"] is None
     assert raised.value.diagnostic["stdout"] == "p123" and raised.value.diagnostic["stderr"] == "unresolved"
+
+
+def test_command_line_hold_lists_each_real_matching_process_but_not_its_caller(native_evidence, tmp_path):
+    target, _ = native_evidence
+    git_dir = tmp_path / "admin"
+    branch = "fixture-hold-" + apply.digest(os.fsencode(tmp_path))[:12]
+    arguments = dict(path=str(target / "live.log"), git_dir=str(git_dir), branch=branch,
+                     unrelated=str(tmp_path / "elsewhere.log"))
+    sleep = shutil.which("sleep")
+    assert sleep
+    # Each child is itself the long-lived process and names one identity value
+    # in its own argv, so killing and waiting for it reaps all this test starts.
+    children = {name: subprocess.Popen([value, "60"], executable=sleep)
+                for name, value in arguments.items()}
+    caller_program = (
+        "import json,os,subprocess,sys; sys.path.insert(0,sys.argv[4]); import workingrcx_fleet_apply as a\n"
+        "own=subprocess.run(['ps','-ww','-p',str(os.getpid()),'-o','command='],capture_output=True,text=True).stdout\n"
+        "try:\n"
+        "    a.process_idle(dict(path=sys.argv[1],git_dir=sys.argv[2],branch='refs/heads/'+sys.argv[3])); held=None\n"
+        "except a.Hold as exc:\n"
+        "    held=dict(reason=str(exc),diagnostic=exc.diagnostic)\n"
+        "print(json.dumps(dict(pid=os.getpid(),own_command=own,held=held)))\n")
+    try:
+        for name, child in children.items():
+            # Wait for the exec'd argv, never the pre-exec forked image.
+            expected = arguments[name] + " 60"
+            deadline = time.monotonic() + 10
+            while _observed_process(child.pid)["command"] != expected:
+                assert time.monotonic() < deadline and child.poll() is None, name
+                time.sleep(0.05)
+        parents = subprocess.run(["ps", "-A", "-o", "ppid="], capture_output=True, text=True,
+                                 check=True, timeout=10).stdout.split()
+        assert not {int(ppid) for ppid in parents} & {child.pid for child in children.values()}
+        caller = subprocess.run([sys.executable, "-B", "-c", caller_program, str(target), str(git_dir),
+                                 branch, str(REPO_ROOT / "mu/tools/executors")],
+                                capture_output=True, text=True, timeout=60,
+                                env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"})
+        assert caller.returncode == 0, caller.stderr
+        result = json.loads(caller.stdout)
+        # The caller's own command line names all three values, yet stays excluded.
+        assert all(value in result["own_command"] for value in (str(target), str(git_dir), branch))
+        assert result["held"]["reason"] == "Active process references target identity"
+        diagnostic = result["held"]["diagnostic"]
+        matched = dict(path=dict(path=str(target)), git_dir=dict(git_dir=str(git_dir)),
+                       branch=dict(branch=branch))
+        assert {p["pid"]: p for p in diagnostic["processes"]} == {
+            children[name].pid: dict(_observed_process(children[name].pid), matched=matched[name])
+            for name in matched}
+        assert all(p["ppid"] == os.getpid() for p in diagnostic["processes"])
+        assert diagnostic["excluded_pid"] == result["pid"]
+        assert result["pid"] not in {p["pid"] for p in diagnostic["processes"]}
+        assert diagnostic["probe"] == "ps" and diagnostic["unparsed_rows"] == []
+        # The caller's probe ran ps under the name of the caller that started it.
+        assert diagnostic["command"] == probe_argv(result["pid"])
+        assert datetime.fromisoformat(diagnostic["observed_at"]).tzinfo is not None
+        # Each identity is its row in the observation that decided the hold;
+        # no later observation is consulted.
+        assert "detail_probe" not in diagnostic
+    finally:
+        for child in children.values():
+            child.kill()
+            child.wait(timeout=10)
+    # Nothing this test started outlives it.
+    survivors = subprocess.run(["ps", "-A", "-ww", "-o", "command="], capture_output=True, text=True,
+                               check=True, timeout=10).stdout.splitlines()
+    assert not [row for row in survivors if any(value in row for value in arguments.values())]
+
+
+def test_command_line_hold_keeps_the_identity_of_a_holder_that_exits_right_after(native_evidence, monkeypatch):
+    target, _ = native_evidence
+    value = str(target / "racing.log")
+    sleep = shutil.which("sleep")
+    assert sleep
+    # A leaf whose own argv names the target, so killing it reaps all this starts.
+    child = subprocess.Popen([value, "60"], executable=sleep)
+    real_run, observations, later = subprocess.run, [], []
+
+    def holder_exits():
+        # The holder exits as soon as it has been observed, before the hold
+        # is described, so no later observation could still list it.
+        child.kill()
+        child.wait(timeout=10)
+
+    def run(command, **kwargs):
+        if command[:1] == ["ps"]:
+            later.append(command)
+        return real_run(command, **kwargs)
+
+    try:
+        deadline = time.monotonic() + 10
+        while _observed_process(child.pid)["command"] != value + " 60":
+            # Wait for the exec'd argv, never the pre-exec forked image.
+            assert time.monotonic() < deadline and child.poll() is None
+            time.sleep(0.05)
+        expected = _observed_process(child.pid)
+        record_real_probe(monkeypatch, observations, after=holder_exits)
+        monkeypatch.setattr(apply.subprocess, "run", run)
+        with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+            apply.process_idle(dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/dev"))
+        diagnostic = raised.value.diagnostic
+        # The exited holder is listed with its whole identity, as it was observed.
+        listed = {p["pid"]: p for p in diagnostic["processes"]}
+        assert listed[child.pid] == dict(expected, matched=dict(path=str(target)))
+        assert all(p["ppid"] is not None and p["started"] is not None for p in listed.values())
+        assert child.returncode is not None and [o["command"] for o in observations] == [PROCESS_PROBE]
+        assert later == [] and "detail_probe" not in diagnostic  # ps was never asked again.
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+
+
+@pytest.mark.parametrize("case", ("listed", "malformed-after-match", "malformed-first",
+                                  "unparsable-start-after-match", "unparsable-start-first", "lc-all", "clear"))
+def test_command_line_hold_identifies_each_match_from_its_one_observation(native_evidence, monkeypatch, case):
+    target, _ = native_evidence
+    own = os.getpid()
+    tail = (101, 7, "Fri Nov 27 22:34:45 2026", f"tail -n 0 -f {target}/live.log")
+    admin = (103, 8, "Fri Nov  6 09:04:05 2026", f"git -C {target}-admin status")
+    table = [(own, 5, "Fri Nov 27 22:30:00 2026", f"python3 caller names {target}"), tail,
+             (102, 1, "Fri Nov 27 22:34:45 2026", "unrelated process"), admin]
+    # The unparsable-start row is eight fields once split and names the target,
+    # but its start time is no C-locale lstart, so it is never realigned into a command.
+    raw = ("continuation without a pid" if case.startswith("malformed")
+           else f"  104     9 - tail -n 0 -f {target}/live.log")
+    if case == "clear":
+        table = [table[0], table[2]]
+    elif case.endswith(("-first", "-after-match")):
+        table.insert(0 if case.endswith("-first") else 2, raw)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    if case == "lc-all":
+        monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    calls = []
+    emulate_ps(monkeypatch, table, calls)
+    ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/dev")
+    # Only the start-time format is fixed; the rendering locale (LC_CTYPE) stays inherited.
+    inherited = {k: v for k, v in os.environ.items() if k != "LC_ALL"}
+    if case == "lc-all":
+        inherited |= dict.fromkeys(("LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC"),
+                                   "en_US.UTF-8")
+    # The probe is ps, found on PATH as before, and captures both outputs within
+    # the same 30 s as before.
+    observation = dict(command=PROCESS_PROBE, executable="ps", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=30, env=inherited | {"LC_TIME": "C"})
+    if case == "clear":
+        assert apply.process_idle(ident)["probe"] == "lsof"
+        assert calls[0] == observation and [call["command"][0] for call in calls] == [PROCESS_PROBE[0], "lsof"]
+        return
+    with pytest.raises(apply.Hold) as raised:
+        apply.process_idle(ident)
+    # One observation decides and describes the hold: ps is never asked again.
+    assert calls == [observation]
+    if case.endswith("-first"):
+        # A row the decision cannot read, before any match, is malformed evidence.
+        assert str(raised.value) == "Process evidence malformed" and raised.value.diagnostic is None
+        return
+    assert str(raised.value) == "Active process references target identity"
+    diagnostic = raised.value.diagnostic
+    # The caller's own row names the target and stays excluded. Each listed
+    # process has its whole identity from that one observation.
+    assert diagnostic == dict(
+        probe="ps", command=PROCESS_PROBE, observed_at=diagnostic["observed_at"], excluded_pid=own,
+        processes=[dict(pid=101, ppid=7, started="Fri Nov 27 22:34:45 2026", command=tail[3],
+                        matched=dict(path=str(target))),
+                   dict(pid=103, ppid=8, started="Fri Nov 6 09:04:05 2026", command=admin[3],
+                        matched=dict(path=str(target)))],
+        unparsed_rows=[raw] if case.endswith("-after-match") else [])
+    assert datetime.fromisoformat(diagnostic["observed_at"]).tzinfo is not None
+    assert json.loads(json.dumps(diagnostic)) == diagnostic
+
+
+@pytest.mark.parametrize("case", ("rows-without-the-added-columns", "blank-rows", "no-rows"))
+def test_observation_out_of_the_probes_shape_holds_before_lsof(native_evidence, monkeypatch, case):
+    target, _ = native_evidence
+    holder = (101, 7, "Fri Nov 27 22:34:45 2026", f"tail -n 0 -f {target}/live.log")
+    stdout = {
+        # The holder's row as the decision probe printed it, without the added
+        # columns: it names the target, yet no row of that shape is read.
+        "rows-without-the-added-columns": f"{holder[0]:>5} {holder[3]}\n".encode(),
+        # No row, or only blank ones, is no process evidence, as an empty
+        # observation always was.
+        "blank-rows": b"     \n   \n",
+        "no-rows": b"",
+    }[case]
+    calls, started = [], []
+    answer_probe(monkeypatch, lambda: (0, stdout, b""), calls)
+    monkeypatch.setattr(apply.subprocess, "run", lambda command, **kwargs: started.append(command))
+    with pytest.raises(apply.Hold) as raised:
+        apply.process_idle(dict(path=str(target), git_dir=None, branch=""))
+    assert str(raised.value) == ("Process evidence malformed" if case == "rows-without-the-added-columns"
+                                 else "Process evidence unavailable")
+    assert raised.value.diagnostic is None
+    # The probe holds by itself: lsof is never asked.
+    assert [call["command"] for call in calls] == [PROCESS_PROBE] and started == []
+
+
+def test_command_line_hold_lists_each_holder_by_its_whole_command_and_derives_no_program_name(native_evidence,
+                                                                                              monkeypatch):
+    target, _ = native_evidence
+    started, log = "Fri Nov 27 22:34:45 2026", f"{target}/live.log"
+    longer, at_a_space = "/" + "x" * 4096 + "/tail", "x" * 4095 + " /tail"
+    # ps joins argv with spaces, so no word of a command reliably names its
+    # program: a path holding a space, a label, another program's name,
+    # trailing spaces, non-ASCII text, or a first word longer than any column.
+    commands = {
+        201: f"/usr/bin/tail -f {log}",
+        202: f"Macintosh HD/bin/cat - {log}",
+        203: f"holder label -f {log}",
+        204: f"python3 -c pass {log}",
+        205: f"cat   - {log}",
+        206: f"é日本/cat - {log}",
+        207: "y" * 4096 + f" - {log}",
+        208: f"{longer} -f {log}",
+        209: f"{at_a_space} -f {log}",
+    }
+    # Text after a line boundary in a holder's command is read as a row, as it
+    # always was, yet it is that holder's own text: the holder is listed once,
+    # never under the pid that text starts with.
+    commands[210] = f"cat - {log}\u2028  211     9 {started} tail -f {log}"
+    calls = []
+    emulate_ps(monkeypatch, [(pid, 7, started, command) for pid, command in commands.items()], calls)
+    with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+        apply.process_idle(dict(path=str(target), git_dir=None, branch=""))
+    # Each holder is listed by its whole command as ps showed it, and nothing derived from it.
+    assert raised.value.diagnostic["processes"] == [
+        dict(pid=pid, ppid=7, started=started, command=command, matched=dict(path=str(target)))
+        for pid, command in commands.items()]
+    assert [call["command"] for call in calls] == [PROCESS_PROBE]
+
+
+@pytest.mark.parametrize("shape", ("relative-path-with-a-space", "path-with-a-space", "dot-relative-path", "label",
+                                   "empty-argv0", "long-argv0", "long-argv0-with-a-space"))
+def test_command_line_hold_lists_each_real_holder_as_ps_shows_it(native_evidence, tmp_path, shape):
+    target, _ = native_evidence
+    cat = shutil.which("cat")
+    assert cat and os.path.isabs(cat)
+    programs = tmp_path / "odd dir"
+    programs.mkdir()
+    (programs / "cat").symlink_to(cat)
+    log = target / "live.log"
+    log.write_text("holder\n")
+    argv0, executable, cwd = {
+        # A relative path from the holder's own directory whose names hold a space.
+        "relative-path-with-a-space": ("odd dir/cat", None, tmp_path),
+        "path-with-a-space": (str(programs / "cat"), None, None),
+        "dot-relative-path": ("./cat", None, programs),
+        "label": ("holder label", cat, None),
+        "empty-argv0": ("", cat, None),
+        "long-argv0": ("/" + "x" * 4096 + "/cat", cat, None),
+        "long-argv0-with-a-space": ("x" * 4095 + " /cat", cat, None),
+    }[shape]
+    # A leaf that reads its input until it closes; its argv names the target.
+    holder = subprocess.Popen([argv0, "-", str(log)], executable=executable, cwd=cwd, env={"RCX_HOLDER": "1"},
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while str(log) not in _observed_process(holder.pid)["command"]:
+            # Wait for the exec'd argv, never the pre-exec forked image.
+            assert time.monotonic() < deadline and holder.poll() is None
+            time.sleep(0.05)
+        observed = _observed_process(holder.pid)
+        with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+            apply.process_idle(dict(path=str(target), git_dir=None, branch=""))
+        assert holder.poll() is None
+    finally:
+        holder.communicate(timeout=10)
+    # ps's own row for the holder, read alone, is the oracle: the hold lists the
+    # holder with exactly that identity and the value it names, and nothing
+    # derived from its command.
+    listed = {p["pid"]: p for p in raised.value.diagnostic["processes"]}
+    assert listed[holder.pid] == dict(observed, matched=dict(path=str(target)))
+    if sys.platform == "darwin" and shape == "empty-argv0":
+        # macOS shows the argument after an empty argv[0] in its place, so the
+        # command's first word is then an argument, never a program name.
+        assert observed["command"].startswith(f"- {log}")
+
+
+def decision_before_the_added_columns(rows, ident):
+    """process_idle's command-line decision as it was before its probe gained the added columns.
+
+    That probe printed `pid=,command=`, its own row as DECISION_PROBE_TEXT,
+    and the decision read the whole observation exactly as below. Rows are
+    (pid, command), in observation order, each as that probe printed it, or a
+    str row printed verbatim. Returns the hold's reason, "lsof" when the
+    decision went on to lsof, or "ValueError" when it raised one.
+    """
+    observation = "".join((row if isinstance(row, str) else f"{row[0]:>5} {row[1]}") + "\n" for row in rows)
+    target = Path(ident["path"])
+    branch_token = str(ident.get("branch") or "").removeprefix("refs/heads/")
+    if branch_token in {"dev", "main", "master"}:
+        branch_token = ""
+    values = tuple(v for v in (str(target), ident.get("git_dir"), branch_token) if v)
+    try:
+        for raw in os.fsdecode(os.fsencode(observation)).splitlines():
+            parts = raw.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                return "Process evidence malformed"
+            if int(parts[0]) != os.getpid() and any(value in parts[1] for value in values):
+                return "Active process references target identity"
+    except ValueError:
+        return "ValueError"
+    return "lsof"
+
+
+LINE_BOUNDARY_CASES = {
+    # case: what the decision did, and does: lsof, a hold's reason, or ValueError.
+    "unrelated-digits-after-a-line-separator": "lsof",
+    "unrelated-digits-after-a-paragraph-separator": "lsof",
+    "unrelated-decimal-digits-after-a-line-separator": "lsof",
+    "unrelated-word-after-a-line-separator": "Process evidence malformed",
+    "unrelated-trailing-line-separator": "Process evidence malformed",
+    "unrelated-unconvertible-digits": "ValueError",
+    "unrelated-too-many-digits": "ValueError",
+    "holder-text-after-a-line-separator": "Active process references target identity",
+    "holder-text-impersonating-an-observed-process": "Active process references target identity",
+    "holder-text-under-the-callers-pid": "lsof",
+    "callers-own-text-under-another-pid": "Active process references target identity",
+    "holder-then-unreadable-text": "Active process references target identity",
+    "unconvertible-text-after-the-deciding-row": "Active process references target identity",
+    "unconvertible-pid-row-after-the-deciding-row": "Active process references target identity",
+}
+
+
+@pytest.mark.parametrize("case", LINE_BOUNDARY_CASES)
+def test_text_after_a_line_boundary_decides_as_before_and_names_only_its_own_process(native_evidence, monkeypatch,
+                                                                                     case):
+    target, _ = native_evidence
+    own, started, log = os.getpid(), "Fri Nov 27 22:34:45 2026", f"{target}/live.log"
+    launchd = (1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd")
+    holder = (101, 7, started, f"tail -f {log}")
+    caller = (own, 1, "Sat Nov 28 01:59:00 2026", "python3 -m pytest")
+    # ps shows U+2028 and U+2029 in an argument as they are. The decision has
+    # always split a row there and read the text after one as `pid command`.
+    later = {
+        "unrelated-digits-after-a-line-separator": "notes\u20282026 review",
+        "unrelated-digits-after-a-paragraph-separator": "notes\u20292026 review",
+        "unrelated-decimal-digits-after-a-line-separator": "notes\u2028\u0663 review",
+        "unrelated-word-after-a-line-separator": "notes\u2028review",
+        "unrelated-trailing-line-separator": "notes\u2028",
+        # Digits int cannot convert: a superscript, and more than its 4300-digit limit.
+        "unrelated-unconvertible-digits": "notes\u2028\u00b2 review",
+        "unrelated-too-many-digits": "notes\u2028" + "1" * 4301 + " review",
+        "holder-text-after-a-line-separator": f"notes\u2028  4242 tail -f {log}",
+        # The holder's own text reads as launchd's row, and names the target.
+        "holder-text-impersonating-an-observed-process": f"notes\u2028    1     0 {launchd[2]} tail -f {log}",
+        "holder-text-under-the-callers-pid": f"notes\u2028  {own} tail -f {log}",
+    }.get(case)
+    table = [launchd, caller]
+    if later is not None:
+        table.append((210, 7, started, f"cat - {later}"))
+    elif case == "callers-own-text-under-another-pid":
+        table[1] = (*caller[:3], f"{caller[3]}\u2028  4242 tail -f {log}")
+    elif case == "holder-then-unreadable-text":
+        table.append((210, 7, started, f"tail -f {log}\u2028review"))
+    elif case == "unconvertible-text-after-the-deciding-row":
+        table += [holder, (103, 1, started, "cat - notes\u2028\u00b2 review")]
+    else:
+        table += [holder, f"{'1' * 4301}     9 {started} tail -f {log}"]
+    calls = []
+    emulate_ps(monkeypatch, table, calls)
+    ident = dict(path=str(target), git_dir=None, branch="")
+    held = None
+    try:
+        apply.process_idle(ident)
+        outcome = "lsof"
+    except apply.Hold as exc:
+        outcome, held = str(exc), exc
+    except ValueError:
+        outcome = "ValueError"
+    # The decision is the one it was before the added columns, on the same observation.
+    before = [row if isinstance(row, str) else (row[0], row[3]) for row in table]
+    assert outcome == decision_before_the_added_columns([*before, (EMULATED_PROBE_PID, DECISION_PROBE_TEXT)],
+                                                        ident) == LINE_BOUNDARY_CASES[case]
+    assert [call["command"] for call in calls][:1] == [PROCESS_PROBE]
+    assert [call["command"][0] for call in calls[1:]] == (["lsof"] if outcome == "lsof" else [])
+    if outcome != "Active process references target identity":
+        assert held is None or held.diagnostic is None
+        return
+    # Each listed holder is a row ps observed, with its whole command; no
+    # process is listed under a pid that text after a line boundary starts with,
+    # and the caller never is, even where its own text decided the hold.
+    listed = {
+        "holder-text-after-a-line-separator": [(210, table[-1][3])],
+        "holder-text-impersonating-an-observed-process": [(210, table[-1][3])],
+        "callers-own-text-under-another-pid": [],
+        "holder-then-unreadable-text": [(210, table[-1][3])],
+        "unconvertible-text-after-the-deciding-row": [(101, holder[3])],
+        "unconvertible-pid-row-after-the-deciding-row": [(101, holder[3])],
+    }[case]
+    # Text the decision never reached, or could not read, is kept verbatim.
+    unparsed = {"holder-then-unreadable-text": ["review"],
+                "unconvertible-text-after-the-deciding-row": ["\u00b2 review"],
+                "unconvertible-pid-row-after-the-deciding-row": [table[-1]]}.get(case, [])
+    assert held.diagnostic == dict(
+        probe="ps", command=PROCESS_PROBE, observed_at=held.diagnostic["observed_at"], excluded_pid=own,
+        processes=[dict(pid=pid, ppid=7, started=started, command=command,
+                        matched=dict(path=str(target))) for pid, command in listed],
+        unparsed_rows=unparsed)
+    assert json.loads(json.dumps(held.diagnostic)) == held.diagnostic
+
+
+@pytest.mark.parametrize("case", ("unrelated", "holder"))
+def test_real_process_with_a_line_separator_in_its_argv_decides_as_before(native_evidence, monkeypatch, case):
+    target, _ = native_evidence
+    cat = shutil.which("cat")
+    assert cat and os.path.isabs(cat)
+    # After the separator: two numbers and a word; or, for the holder, launchd's
+    # row naming the target, which only this process's own argument shows.
+    # This process is real, so every reader of the whole process table that runs
+    # while it lives, in any test, observes this argument too. Each text after the
+    # separator therefore reads as a whole `pid ppid command` row, and a reader
+    # that refuses any other row, as completion's log reader adoption does, is
+    # never handed one by this test.
+    argument = ("notes\u20282026 2025 review" if case == "unrelated"
+                else f"notes\u2028    1     0 Sun Nov 15 00:01:46 2026 tail -f {target}/live.log")
+    real_run, observations = subprocess.run, []
+
+    def observed(command, **kwargs):
+        if command[0] == "lsof":
+            # Open files are not this test's evidence; the command-line decision is.
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+        return real_run(command, **kwargs)
+
+    # It reads its input until that closes; its argument names no file it can open.
+    process = subprocess.Popen(["cat", "-", argument], executable=cat, stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while not _observed_process(process.pid)["command"].startswith("cat - notes"):
+            # Wait for the exec'd argv, never the pre-exec forked image.
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.05)
+        record_real_probe(monkeypatch, observations)
+        monkeypatch.setattr(apply.subprocess, "run", observed)
+        ident = dict(path=str(target), git_dir=None, branch="")
+        try:
+            result, held = apply.process_idle(ident), None
+        except apply.Hold as exc:
+            result, held = None, exc
+        assert process.poll() is None
+    finally:
+        process.communicate(timeout=10)
+    (observation,) = observations
+    rows = observed_rows(observation["stdout"])
+    if sys.platform == "darwin":
+        # macOS ps shows the separator as it is, so the decision splits this row there.
+        assert "\u2028" in rows[process.pid]["command"]
+    assert read_before(rows[observation["pid"]]) == DECISION_PROBE_TEXT
+    # Judge the decision against this same observation, as the decision probe printed it.
+    before = decision_before_the_added_columns([(pid, read_before(row)) for pid, row in rows.items()], ident)
+    if case == "unrelated":
+        assert before == "lsof" and held is None and result["probe"] == "lsof"
+        return
+    assert before == str(held) == "Active process references target identity"
+    # The one process whose argument names the target is listed, as ps observed
+    # it; launchd, whose row that argument imitates, is not.
+    assert held.diagnostic["processes"] == [dict(rows[process.pid], matched=dict(path=str(target)))]
+    assert 1 not in {p["pid"] for p in held.diagnostic["processes"]}
+
+
+@pytest.mark.parametrize("separate", (False, True), ids=("idle", "separate-process"))
+@pytest.mark.parametrize("token", ("lstart", "ppid", "ppid=,lstart=", "rcx-process-idle-probe", "caller-pid"))
+def test_branch_named_only_by_this_probe_argv_still_reaches_lsof(native_evidence, monkeypatch, token, separate):
+    target, _ = native_evidence
+    # The name the probe runs under holds the caller's own pid.
+    token = str(os.getpid()) if token == "caller-pid" else token
+    # ps lists its own row: this probe's argv names the branch, while the probe
+    # the decision reads that row as does not.
+    assert token in " ".join(PROCESS_PROBE) and token not in DECISION_PROBE_TEXT
+    table = [(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"),
+             (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", f"python3 -m pytest -k {token}")]
+    if separate:
+        table.append((4242, 1, "Sat Nov 28 02:00:01 2026", f"git fetch origin {token}"))
+    calls = []
+    emulate_ps(monkeypatch, table, calls)
+    ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token)
+    if not separate:
+        assert apply.process_idle(ident)["probe"] == "lsof"
+        assert [call["command"][0] for call in calls] == [PROCESS_PROBE[0], "lsof"]
+        return
+    with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+        apply.process_idle(ident)
+    diagnostic = raised.value.diagnostic
+    assert diagnostic["excluded_pid"] == os.getpid()
+    assert diagnostic["processes"] == [dict(pid=4242, ppid=1, started="Sat Nov 28 02:00:01 2026",
+                                            command=f"git fetch origin {token}", matched=dict(branch=token))]
+    assert [call["command"] for call in calls] == [PROCESS_PROBE]
+
+
+@pytest.mark.parametrize("token", ("command", "ww", "pid", "pid=,command="))
+def test_branch_named_by_the_decision_probe_argv_still_holds_on_the_probe_itself(native_evidence, monkeypatch, token):
+    target, _ = native_evidence
+    # The decision has always read its own probe as DECISION_PROBE_TEXT, which
+    # names this branch: the branch held before and still holds, on the probe's
+    # own row, which is now listed with its whole identity.
+    assert token in DECISION_PROBE_TEXT
+    table = [(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"),
+             (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", f"python3 -m pytest -k {token}")]
+    calls = []
+    emulate_ps(monkeypatch, table, calls)
+    with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+        apply.process_idle(dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token))
+    assert raised.value.diagnostic["processes"] == [dict(
+        pid=EMULATED_PROBE_PID, ppid=os.getpid(), started="Sat Nov 28 02:00:00 2026",
+        command=" ".join(PROCESS_PROBE), read_as=DECISION_PROBE_TEXT, matched=dict(branch=token))]
+    assert [call["command"] for call in calls] == [PROCESS_PROBE]
+
+
+# Other processes running, apart from process_idle, a probe argv that names a
+# process other than their parent: this caller's probe argv, under a shell or
+# under launchd, and another process's, under this caller. Each ran that same
+# argv before the added columns too, so each reads as ps rendered it.
+SHELL = (4000, 1, "Sat Nov 28 01:59:30 2026", "-zsh")
+IDENTICAL_PROBE_PARENTS = ("shell", "launchd", "this-caller")
+
+
+def identical_probe_rows(parent):
+    if parent == "shell":
+        return [SHELL, (4243, SHELL[0], "Sat Nov 28 02:00:00 2026", " ".join(PROCESS_PROBE))]
+    if parent == "launchd":
+        return [(4244, 1, "Sat Nov 28 02:00:00 2026", " ".join(PROCESS_PROBE))]
+    return [SHELL, (4244, os.getpid(), "Sat Nov 28 02:00:00 2026", " ".join(probe_argv(SHELL[0])))]
+
+
+# The probes of other process_idle calls running at the same time: one started
+# by another caller's process, and one by this caller's own, as another thread's
+# call starts it. Each names its own parent. Before the added columns each ran
+# as DECISION_PROBE_TEXT, as this call's own probe did.
+PEER_CALLER = (4100, 1, "Sat Nov 28 01:59:40 2026", "python3 -m worktree_lifecycle")
+PEER_PROBE_CALLERS = ("another-caller", "this-caller")
+
+
+def peer_probe_rows(caller):
+    """Another call's probe row, after its caller's row when that caller is another process; and its pid."""
+    if caller == "another-caller":
+        return [PEER_CALLER, (4101, PEER_CALLER[0], "Sat Nov 28 02:00:00 2026",
+                              " ".join(probe_argv(PEER_CALLER[0])))], 4101
+    return [(4102, os.getpid(), "Sat Nov 28 02:00:00 2026", " ".join(PROCESS_PROBE))], 4102
+
+
+@pytest.mark.parametrize("others", ("alone", *IDENTICAL_PROBE_PARENTS, *(f"probe-of-{caller}" for caller in
+                                                                          PEER_PROBE_CALLERS)))
+def test_idle_decision_is_the_decision_probes_for_every_value_either_probe_names(native_evidence, monkeypatch,
+                                                                                  others):
+    target, _ = native_evidence
+    probes = set()
+    if others.startswith("probe-of-"):
+        others_rows, probe = peer_probe_rows(others.removeprefix("probe-of-"))
+        probes.add(probe)
+    else:
+        others_rows = identical_probe_rows(others) if others != "alone" else []
+    texts = (" ".join(PROCESS_PROBE), DECISION_PROBE_TEXT, *(row[3] for row in others_rows))
+    values = {text[start:end] for text in texts
+              for start in range(len(text)) for end in range(start + 1, len(text) + 1)}
+    # Values only this probe's argv names, only the decision probe's, and both,
+    # among them the caller's pid in the name the probe runs under.
+    assert {"lstart", "pid=,command=", "command", str(os.getpid())} <= values
+    rows = [(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"), *others_rows]
+    calls = []
+    emulate_ps(monkeypatch, [*rows, (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", "python3 -m pytest")], calls)
+    for value in sorted(values):
+        # The decision probe's own observation: its own row, and any other
+        # call's probe, showing exactly DECISION_PROBE_TEXT, and every other
+        # process as ps rendered it, one running a probe argv apart from
+        # process_idle included. The caller stays excluded.
+        before = any(value in command for command in [
+            *(DECISION_PROBE_TEXT if row[0] in probes else row[3] for row in rows), DECISION_PROBE_TEXT])
+        try:
+            apply.process_idle(dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + value))
+            held = False
+        except apply.Hold as exc:
+            assert str(exc) == "Active process references target identity", value
+            held = True
+        assert held == before, value
+
+
+@pytest.mark.parametrize("token", ("lstart", "ppid", "ppid=,lstart=", "command", "ww", "pid", "pid=,command="))
+@pytest.mark.parametrize("parent", IDENTICAL_PROBE_PARENTS)
+def test_another_process_running_the_probe_argv_holds_as_ps_rendered_it(native_evidence, monkeypatch,
+                                                                        parent, token):
+    target, _ = native_evidence
+    # ps lists another process running, apart from process_idle, a probe argv
+    # that names a process other than its parent, beside this call's own probe.
+    # Only a probe, a row whose argv names its own parent, is read as the
+    # decision probe. The other process is matched as ps rendered it, as it
+    # always was, so a branch only the added columns name holds on it. Every
+    # token here is named by one of the two texts or both.
+    identical = identical_probe_rows(parent)
+    table = [(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"),
+             (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", "python3 -m pytest"), *identical]
+    calls = []
+    emulate_ps(monkeypatch, table, calls)
+    probe = " ".join(PROCESS_PROBE)
+    expected = [dict(pid=row[0], ppid=row[1], started=row[2], command=row[3], matched=dict(branch=token))
+                for row in identical if token in row[3]]
+    assert bool(expected) == (token in probe)
+    if token in DECISION_PROBE_TEXT:
+        expected.append(dict(pid=EMULATED_PROBE_PID, ppid=os.getpid(), started="Sat Nov 28 02:00:00 2026",
+                             command=probe, read_as=DECISION_PROBE_TEXT, matched=dict(branch=token)))
+    with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+        apply.process_idle(dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token))
+    assert raised.value.diagnostic["excluded_pid"] == os.getpid()
+    assert raised.value.diagnostic["processes"] == expected
+    assert [call["command"] for call in calls] == [PROCESS_PROBE]
+
+
+@pytest.mark.parametrize("token", ("lstart", "ppid", "ppid=,lstart=", "rcx-process-idle-probe", "command", "ww",
+                                   "pid", "pid=,command="))
+@pytest.mark.parametrize("caller", PEER_PROBE_CALLERS)
+def test_another_calls_probe_reads_as_the_decision_probe_it_ran(native_evidence, monkeypatch, caller, token):
+    target, _ = native_evidence
+    # Another process_idle call's probe runs beside this call's own, its argv
+    # naming its own parent. Before the added columns it ran as
+    # DECISION_PROBE_TEXT, so a branch only the added columns or the name give
+    # still never holds on it, and one the decision probe names still holds on
+    # both probes.
+    rows, peer = peer_probe_rows(caller)
+    table = [(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"),
+             (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", "python3 -m pytest"), *rows]
+    calls = []
+    emulate_ps(monkeypatch, table, calls)
+    ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token)
+    # Every token here is named by the probe argv, by the decision probe, or by both.
+    assert token in " ".join(PROCESS_PROBE) or token in DECISION_PROBE_TEXT
+    if token not in DECISION_PROBE_TEXT:
+        assert apply.process_idle(ident)["probe"] == "lsof"
+        assert [call["command"][0] for call in calls] == [PROCESS_PROBE[0], "lsof"]
+        return
+    with pytest.raises(apply.Hold, match="^Active process references target identity$") as raised:
+        apply.process_idle(ident)
+    # Each probe is listed with its whole identity and the text it was read as.
+    assert raised.value.diagnostic["processes"] == [
+        dict(pid=peer, ppid=next(row[1] for row in rows if row[0] == peer), started="Sat Nov 28 02:00:00 2026",
+             command=next(row[3] for row in rows if row[0] == peer), read_as=DECISION_PROBE_TEXT,
+             matched=dict(branch=token)),
+        dict(pid=EMULATED_PROBE_PID, ppid=os.getpid(), started="Sat Nov 28 02:00:00 2026",
+             command=" ".join(PROCESS_PROBE), read_as=DECISION_PROBE_TEXT, matched=dict(branch=token))]
+    assert [call["command"] for call in calls] == [PROCESS_PROBE]
+
+
+# A process that starts, apart from process_idle, ps with this caller's probe
+# argv, which names this caller and not that process, and stops it at once, so
+# that ps stays listed until this process is told to finish. Its own command
+# line names neither branch the real test uses.
+_IDENTICAL_ARGV_RUNNER = (
+    "import json, os, signal, subprocess, sys\n"
+    "peer = subprocess.Popen(json.loads(os.environ['RCX_TEST_PEER_PROBE']), executable='ps',\n"
+    "                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "os.kill(peer.pid, signal.SIGSTOP)\n"
+    "print(peer.pid, flush=True)\n"
+    "sys.stdin.readline()\n"
+    "os.kill(peer.pid, signal.SIGKILL)\n"
+    "peer.wait()\n")
+
+
+def probe_environment(target):
+    """The environment process_idle runs its probe in, read from its own call on an idle host."""
+    calls = []
+    with pytest.MonkeyPatch.context() as patch:
+        emulate_ps(patch, [], calls)
+        assert apply.process_idle(dict(path=str(target), git_dir=None, branch=""))["probe"] == "lsof"
+    assert [call["command"][0] for call in calls] == [PROCESS_PROBE[0], "lsof"]
+    return calls[0]["env"]
+
+
+@pytest.mark.parametrize("token", ("lstart", "command"))
+@pytest.mark.parametrize("parent", ("another-process", "this-caller"))
+def test_real_process_running_the_probe_argv_is_read_as_ps_rendered_it(native_evidence, monkeypatch,
+                                                                       parent, token):
+    target, _ = native_evidence
+    # Another process runs this caller's probe argv; this caller runs one that
+    # names launchd. Neither argv names the parent of the ps running it.
+    identical = PROCESS_PROBE if parent == "another-process" else probe_argv(1)
+    probe_text, identical_text = " ".join(PROCESS_PROBE), " ".join(identical)
+    # Each token is in the probe's argv; only "command" is also in the decision probe's.
+    assert token in identical_text and token not in _IDENTICAL_ARGV_RUNNER
+    real_run, observations = subprocess.run, []
+
+    def observed(command, **kwargs):
+        if command[0] == "lsof":
+            # Open files are not this test's evidence; the command-line decision is.
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+        return real_run(command, **kwargs)
+
+    # The identical process runs in the environment process_idle gives its own probe.
+    environment = probe_environment(target)
+    runner = peer = None
+
+    def release():
+        if runner is not None and runner.poll() is None:
+            runner.communicate("\n", timeout=10)
+        if peer is not None:
+            if peer.poll() is None:
+                peer.kill()
+            peer.wait(timeout=10)
+
+    try:
+        for _attempt in range(5):
+            if parent == "another-process":
+                runner = subprocess.Popen([sys.executable, "-B", "-c", _IDENTICAL_ARGV_RUNNER],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                    env=environment | {"RCX_TEST_PEER_PROBE": json.dumps(identical)})
+                pid = int(runner.stdout.readline())
+            else:
+                # This caller itself runs ps, apart from process_idle, under the name of another process.
+                peer = subprocess.Popen(identical, executable="ps", stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, env=environment)
+                os.kill(peer.pid, signal.SIGSTOP)
+                pid = peer.pid
+            expected = _observed_process(pid)
+            # Retry only if it finished before it could be stopped.
+            if expected["command"] == identical_text:
+                break
+            release()
+        assert expected["command"] == identical_text
+        assert expected["ppid"] == (runner.pid if parent == "another-process" else os.getpid())
+        record_real_probe(monkeypatch, observations)
+        monkeypatch.setattr(apply.subprocess, "run", observed)
+        ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token)
+        try:
+            result, held = apply.process_idle(ident), None
+        except apply.Hold as exc:
+            result, held = None, exc
+        (observation,) = observations
+        rows = observed_rows(observation["stdout"])
+        # One observation lists both: this call's own probe, a child of this
+        # caller showing exactly its argv, and the other process.
+        own = observation["pid"]
+        assert rows[pid] == expected and own != pid
+        assert (rows[own]["ppid"], rows[own]["command"]) == (os.getpid(), probe_text)
+        # This call's probe, and any other call's probe then running, reads as
+        # the decision probe; the other process, whose argv does not name its
+        # parent, as ps rendered it.
+        assert read_before(rows[own]) == DECISION_PROBE_TEXT and read_before(rows[pid]) == identical_text
+
+        # Judge the decision against this same observation.
+        values = dict(path=str(target), git_dir=str(target / "admin"), branch=token)
+        named = {p: {name: value for name, value in values.items() if value in read_before(row)}
+                 for p, row in rows.items() if p != os.getpid()}
+        namers = {p: matched for p, matched in named.items() if matched}
+        # The other process names the branch as ps rendered it, so it holds,
+        # exactly as it did before the probe gained its added columns.
+        assert namers[pid] == dict(branch=token)
+        assert result is None and str(held) == "Active process references target identity"
+        assert {p["pid"]: p for p in held.diagnostic["processes"]} == {
+            p: dict(rows[p], matched=matched,
+                    **(dict(read_as=DECISION_PROBE_TEXT) if read_before(rows[p]) != rows[p]["command"] else {}))
+            for p, matched in namers.items()}
+        assert "read_as" not in {p["pid"]: p for p in held.diagnostic["processes"]}[pid]
+    finally:
+        release()
+    if runner is not None:
+        assert runner.returncode == 0
+
+
+@pytest.mark.parametrize("separate", (False, True), ids=("idle", "separate-process"))
+@pytest.mark.parametrize("token", ("lstart", "command"))
+def test_real_probe_reads_its_own_row_as_the_decision_probe(native_evidence, monkeypatch, token, separate):
+    target, _ = native_evidence
+    require_system_lsof(target)
+    observations = []
+    sleep = shutil.which("sleep")
+    assert sleep
+    child = subprocess.Popen([token, "60"], executable=sleep) if separate else None
+    try:
+        deadline = time.monotonic() + 10
+        while child and _observed_process(child.pid)["command"] != token + " 60":
+            # Wait for the exec'd argv, never the pre-exec forked image.
+            assert time.monotonic() < deadline and child.poll() is None
+            time.sleep(0.05)
+        # The real probe, in the environment process_idle gives it, keeping its
+        # PID so its own row can be found.
+        record_real_probe(monkeypatch, observations)
+        ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token)
+        try:
+            result, held = apply.process_idle(ident), None
+        except apply.Hold as exc:
+            result, held = None, exc
+        (observation,) = observations
+        # Under the fixed start-time format every real row has all four columns.
+        rows = observed_rows(observation["stdout"])
+        # Real ps lists itself, a child of this caller, showing exactly its argv,
+        # and the decision reads that row as the probe it always ran.
+        assert (rows[observation["pid"]]["ppid"], rows[observation["pid"]]["command"]) == (
+            os.getpid(), " ".join(PROCESS_PROBE))
+        assert read_before(rows[observation["pid"]]) == DECISION_PROBE_TEXT
+
+        # Judge the decision against this same observation: any other process on
+        # this host may name the branch at that instant, and another call's
+        # probe running then reads as the decision probe, as this call's does.
+        values = dict(path=str(target), git_dir=str(target / "admin"), branch=token)
+        named = {pid: {name: value for name, value in values.items() if value in read_before(row)}
+                 for pid, row in rows.items() if pid != os.getpid()}
+        namers = {pid: matched for pid, matched in named.items() if matched}
+        # The probe names the branch exactly when the probe it is read as does.
+        assert (observation["pid"] in namers) == (token in DECISION_PROBE_TEXT)
+        assert child is None or child.pid in namers
+        if not namers:
+            assert held is None and result["probe"] == "lsof"
+        else:
+            assert str(held) == "Active process references target identity"
+            assert held.diagnostic["excluded_pid"] == os.getpid()
+            # Each holder's whole identity is its row in the deciding observation.
+            assert {p["pid"]: p for p in held.diagnostic["processes"]} == {
+                pid: dict(rows[pid], matched=matched,
+                          **(dict(read_as=DECISION_PROBE_TEXT) if read_before(rows[pid]) != rows[pid]["command"]
+                             else {}))
+                for pid, matched in namers.items()}
+        if child:
+            listed = {p["pid"]: p for p in held.diagnostic["processes"]}
+            assert listed[child.pid] == dict(_observed_process(child.pid), matched=dict(branch=token))
+    finally:
+        if child:
+            child.kill()
+            child.wait(timeout=10)
+
+
+# Each token is named by this probe's argv, by the decision probe's, or by both.
+PROBE_TOKENS = ("lstart", "ppid", "ppid=,lstart=", "rcx-process-idle-probe", "command", "ww", "pid",
+                "pid=,command=")
+
+
+@pytest.mark.parametrize("token", PROBE_TOKENS)
+def test_overlapping_callers_each_decide_as_their_probes_did_before_the_added_columns(native_evidence, monkeypatch,
+                                                                                       token):
+    target, _ = native_evidence
+    # Two callers of process_idle at once, here two threads of this caller.
+    # Each emulated probe, when it observes, lists every probe then running,
+    # each showing its own argv, as ps lists itself. Neither observes until
+    # both probes run, and neither is reaped until both have observed, so
+    # each observation lists both; were either kept waiting for the other,
+    # its probe would never start and both would fail.
+    fixed = [(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"),
+             (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", "python3 -m pytest")]
+    first, second = EMULATED_PROBE_PID, EMULATED_PROBE_PID + 1
+    state, in_flight, listed, pids = threading.Lock(), {}, {}, iter((first, second))
+    both_running, both_observed = threading.Barrier(2, timeout=10), threading.Barrier(2, timeout=10)
+
+    class InFlightProbe:
+        def __init__(self, args):
+            with state:
+                self.args, self.pid, self.returncode = list(args), next(pids), None
+                in_flight[self.pid] = self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            with state:
+                del in_flight[self.pid]  # Reaped.
+            return False
+
+        def communicate(self, timeout=None):
+            both_running.wait()
+            with state:
+                listed[self.pid] = sorted(in_flight)
+                rows = [*fixed, *((pid, os.getpid(), "Sat Nov 28 02:00:00 2026", " ".join(probe.args))
+                                  for pid, probe in sorted(in_flight.items()))]
+            both_observed.wait()
+            self.returncode = 0
+            return rendered_observation(rows), b""
+
+        def kill(self):
+            pass  # Nothing was started.
+
+    def popen(args, *positional, **kwargs):
+        assert list(args) == PROCESS_PROBE and kwargs["executable"] == "ps" and not positional, args
+        return InFlightProbe(args)
+
+    def lsof(command, **kwargs):
+        assert command[0] == "lsof", command
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(apply.subprocess, "Popen", popen)
+    monkeypatch.setattr(apply.subprocess, "run", lsof)
+    ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token)
+    outcomes = {}
+
+    def call(name):
+        try:
+            outcomes[name] = apply.process_idle(ident)["probe"]
+        except apply.Hold as exc:
+            outcomes[name] = str(exc)
+        except BaseException as exc:  # Reported by the comparison below.
+            outcomes[name] = repr(exc)
+
+    callers = {name: threading.Thread(target=call, args=(name,)) for name in ("first", "second")}
+    for caller in callers.values():
+        caller.start()
+    for caller in callers.values():
+        caller.join(60)
+        assert not caller.is_alive()
+    # Each observation lists both probes: neither caller waited for the other.
+    assert listed == {first: [first, second], second: [first, second]}
+    # Before the added columns both probes ran as DECISION_PROBE_TEXT, and
+    # either observation could list both. Each caller decides as it did then.
+    before = decision_before_the_added_columns(
+        [*((row[0], row[3]) for row in fixed), (first, DECISION_PROBE_TEXT), (second, DECISION_PROBE_TEXT)], ident)
+    assert before == ("Active process references target identity" if token in DECISION_PROBE_TEXT else "lsof")
+    assert outcomes == dict(first=before, second=before)
+
+
+# Another caller's process. It calls process_idle and stops that call's real
+# probe as soon as it starts, so the probe keeps running until the test
+# continues it. Its program is read from stdin, so its own command line names
+# nothing, and its target is an empty directory.
+_STOPPED_PROBE_CALLER = (
+    "import json, os, signal, subprocess, sys\n"
+    "sys.path.insert(0, os.environ['RCX_TEST_EXECUTORS'])\n"
+    "import workingrcx_fleet_apply as fleet\n"
+    "probe = [f'rcx-process-idle-probe-{os.getpid()}', *json.loads(os.environ['RCX_TEST_PROBE_OPTIONS'])]\n"
+    "real = subprocess.Popen\n"
+    "class Stopped(real):\n"
+    "    def __init__(self, args, *rest, **kwargs):\n"
+    "        super().__init__(args, *rest, **kwargs)\n"
+    "        if list(args) == probe:\n"
+    "            os.kill(self.pid, signal.SIGSTOP)\n"
+    "            print(self.pid, flush=True)\n"
+    "subprocess.Popen = Stopped\n"
+    "try:\n"
+    "    result = fleet.process_idle(dict(path=os.environ['RCX_TEST_TARGET'], git_dir=None, branch=''))['probe']\n"
+    "except fleet.Hold as exc:\n"
+    "    result = str(exc)\n"
+    "print(json.dumps(result), flush=True)\n")
+
+
+@pytest.mark.parametrize("token", ("lstart", "command"))
+def test_real_overlapping_callers_decide_as_before_and_neither_waits(native_evidence, monkeypatch, tmp_path, token):
+    target, _ = native_evidence
+    probe_text = " ".join(PROCESS_PROBE)
+    # Each token is in the probe's argv; only "command" is also in the decision probe's.
+    assert token in probe_text and token not in _STOPPED_PROBE_CALLER
+    idle = tmp_path / "idle"
+    idle.mkdir()
+    real_run, observations = subprocess.run, []
+
+    def observed(command, **kwargs):
+        if command[0] == "lsof":
+            # Open files are not this test's evidence; the command-line decision is.
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+        return real_run(command, **kwargs)
+
+    def state(pid):
+        return subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True,
+                              timeout=10).stdout
+
+    def resume(pid):
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+
+    other = stopped = caller = None
+    outcome = {}
+    try:
+        for _attempt in range(5):
+            other = subprocess.Popen([sys.executable, "-B", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     text=True, cwd=tmp_path,
+                                     env=os.environ | dict(RCX_TEST_EXECUTORS=str(REPO_ROOT / "mu/tools/executors"),
+                                                           RCX_TEST_PROBE_OPTIONS=json.dumps(PROCESS_PROBE[1:]),
+                                                           RCX_TEST_TARGET=str(idle), PYTHONDONTWRITEBYTECODE="1"))
+            other.stdin.write(_STOPPED_PROBE_CALLER)
+            other.stdin.close()
+            line = other.stdout.readline()
+            assert line.strip().isdecimal(), line
+            stopped = int(line)
+            # Retry only if its probe finished before it could be stopped.
+            if "T" in state(stopped):
+                break
+            resume(stopped)
+            other.stdout.read()
+            assert other.wait(timeout=60) == 0
+            other = stopped = None
+        assert stopped is not None
+        record_real_probe(monkeypatch, observations)
+        monkeypatch.setattr(apply.subprocess, "run", observed)
+        ident = dict(path=str(target), git_dir=str(target / "admin"), branch="refs/heads/" + token)
+
+        def call():
+            try:
+                outcome["result"] = apply.process_idle(ident)
+            except apply.Hold as exc:
+                outcome["held"] = exc
+
+        # This caller checks its own target while the other caller's probe is
+        # still running, and finishes without waiting for it.
+        caller = threading.Thread(target=call)
+        caller.start()
+        caller.join(30)
+        assert not caller.is_alive() and outcome
+        assert "T" in state(stopped)
+        resume(stopped)
+        assert json.loads(other.stdout.readline())
+        assert other.wait(timeout=60) == 0
+    finally:
+        if other is not None and other.poll() is None:
+            if stopped is not None:
+                resume(stopped)
+            try:
+                other.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                other.kill()
+                other.wait(timeout=10)
+        if caller is not None:
+            caller.join(60)
+    (observation,) = observations
+    rows = observed_rows(observation["stdout"])
+    own = observation["pid"]
+    # This caller's observation lists the other caller's probe, still running,
+    # a child of that caller showing the argv that names it, beside its own.
+    assert (rows[stopped]["ppid"], rows[stopped]["command"]) == (other.pid, " ".join(probe_argv(other.pid)))
+    assert (rows[own]["ppid"], rows[own]["command"]) == (os.getpid(), probe_text)
+    # Both read as the decision probe each ran before the added columns.
+    assert read_before(rows[stopped]) == read_before(rows[own]) == DECISION_PROBE_TEXT
+
+    # Judge the decision against this same observation.
+    values = dict(path=str(target), git_dir=str(target / "admin"), branch=token)
+    named = {pid: {name: value for name, value in values.items() if value in read_before(row)}
+             for pid, row in rows.items() if pid != os.getpid()}
+    namers = {pid: matched for pid, matched in named.items() if matched}
+    # The other caller's probe names the branch exactly when this call's does:
+    # when the decision probe both ran as names it.
+    assert (own in namers) == (stopped in namers) == (token in DECISION_PROBE_TEXT)
+    if not namers:
+        assert "held" not in outcome and outcome["result"]["probe"] == "lsof"
+        return
+    held = outcome["held"]
+    assert str(held) == "Active process references target identity"
+    assert {p["pid"]: p for p in held.diagnostic["processes"]} == {
+        pid: dict(rows[pid], matched=matched,
+                  **(dict(read_as=DECISION_PROBE_TEXT) if read_before(rows[pid]) != rows[pid]["command"] else {}))
+        for pid, matched in namers.items()}
+
+
+def test_probe_that_does_not_finish_is_killed_and_its_timeout_raised(native_evidence, monkeypatch):
+    target, _ = native_evidence
+    killed = []
+
+    def timed_out():
+        raise subprocess.TimeoutExpired(PROCESS_PROBE, 30)
+
+    answer_probe(monkeypatch, timed_out)
+    monkeypatch.setattr(AnsweredProbe, "kill", lambda probe: killed.append(probe.pid))
+    with pytest.raises(subprocess.TimeoutExpired):
+        apply.process_idle(dict(path=str(target), git_dir=None, branch=""))
+    # As subprocess.run did: the probe is killed before it is reaped, and the timeout is raised.
+    assert killed == [EMULATED_PROBE_PID]
 
 
 def test_reconciliation_protection_and_active_ownership_remain_individual_holds(reconciliation):
@@ -1327,7 +2533,8 @@ def test_reconciliation_callback_never_reuses_an_earlier_clear_lsof(reconciliati
 
     def probe(command, **kwargs):
         if command[0] == "ps":
-            return SimpleNamespace(returncode=0, stdout=f"{os.getpid()} test\n".encode(), stderr=b"")
+            # process_idle's own probe is answered below; any other ps, as before.
+            return SimpleNamespace(returncode=0, stdout=caller_only_observation(), stderr=b"")
         if command[0] == "lsof":
             stderr = b"lsof: uncertain callback observation" if binding_finished and str(f.targets[0]) in command else b""
             return SimpleNamespace(returncode=1, stdout=b"", stderr=stderr)
@@ -1338,6 +2545,7 @@ def test_reconciliation_callback_never_reuses_an_earlier_clear_lsof(reconciliati
         binding_finished = True
         return real_execute(repo, ident, **kwargs)
 
+    answer_probe(monkeypatch, lambda: (0, caller_only_observation(), b""))
     monkeypatch.setattr(apply.subprocess, "run", probe)
     monkeypatch.setattr(apply, "process_idle", f.original_idle)
     monkeypatch.setattr(boundary, "execute_terminal_mutation_once", execute)

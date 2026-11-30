@@ -867,6 +867,133 @@ def completion_lock(directory: Path):
         yield
 
 
+# The most any record an attempt persists holds of one hold's diagnostic,
+# measured as JSON with "," and ":" separators and every non-ASCII character
+# escaped. Each record holds that hold's summary once and nothing else of it.
+HOLD_SUMMARY_LIMIT = 4096
+_LSOF_PROCESS_FIELD = re.compile(r"^([pc])(.*)$", re.MULTILINE)
+
+
+# The summary helpers accept any value and never raise: an exception while
+# handling a hold would leave its claimed attempt without a result.
+def _summary_int(value: object) -> int | None:
+    return value if type(value) is int and abs(value) < 2 ** 63 else None
+
+
+def _summary_text(value: object) -> str | None:
+    return value if type(value) is str else None
+
+
+def _summary_size(summary: dict) -> int:
+    return len(json.dumps(summary, separators=(",", ":")).encode())
+
+
+def _command_line_holder(process: object) -> dict:
+    """One command-line holder: its pid, parent pid, start time and matched values only.
+
+    No program name is derived and no command text is copied: a command line
+    joins argv with spaces, so no part of it reliably names a program.
+    """
+    process = process if type(process) is dict else {}
+    matched = process.get("matched") if type(process.get("matched")) is dict else {}
+    return dict(pid=_summary_int(process.get("pid")), ppid=_summary_int(process.get("ppid")),
+                started=_summary_text(process.get("started")),
+                matched={name: value for name, value in matched.items()
+                         if type(name) is str and type(value) is str})
+
+
+def _lsof_observed(stdout: object, returncode: int | None) -> tuple[list[dict], bool]:
+    """The pid and command-name pairs of the complete records in lsof -F output, and no other field.
+
+    lsof ends every field with a newline, and starts each process's record
+    with its pid field, then its command-name field, then the fields of the
+    files it has open, each file's ending with its name field. Whatever
+    follows the last newline is a field the capture cut, so it is never
+    read as a value. A record is complete once lsof has ended it: once the
+    next record has begun, or once lsof has finished its output, which it
+    has only when it exited by itself with 0 or 1, the return codes
+    process_idle accepts from it, right after a name field. A capture that
+    ends anywhere else, or a probe that ended any other way, leaves the
+    last record begun unfinished: more of its fields could follow, however
+    many of them ended. So the only record a capture can end inside is the
+    last one it began: when that record is not complete, neither its pid
+    nor its command name is listed, and the second value returned is True.
+    A process field that is not a pid is kept as None, so a command name
+    that follows it is never attributed to another process.
+    """
+    text = _summary_text(stdout) or ""
+    ended = text[:text.rfind("\n") + 1]
+    cut = text[len(ended):]
+    observed = []
+    for key, value in (field.groups() for field in _LSOF_PROCESS_FIELD.finditer(ended)):
+        if key == "p":
+            observed.append(dict(pid=int(value) if re.fullmatch("[0-9]{1,18}", value) else None,
+                                 command_name=None))
+        elif observed and observed[-1]["command_name"] is None:
+            observed[-1]["command_name"] = value
+    if cut.startswith("p"):
+        # The capture ends inside the pid field of a record it began, so every record before it is complete.
+        return observed, True
+    # lsof finished its output: it exited by itself with 0 or 1 right after a name field, and nothing follows.
+    finished = (not cut and ended[:-1].rpartition("\n")[2].startswith("n")
+                and type(returncode) is int and returncode in (0, 1))
+    if observed and not finished:
+        # Neither a next record nor lsof's finished output ended the last record begun: the capture ends inside it.
+        return observed[:-1], True
+    return observed, False
+
+
+def _hold_summary(diagnostic: object) -> dict | None:
+    """What a completion attempt persists of a process hold's diagnostic.
+
+    Command-line holders keep their pid, parent pid, start time and matched
+    identity values. lsof evidence keeps its return code, None when the probe
+    gave none, and the pid and command-name pairs of the complete records it
+    observed, possibly none; lsof reports those names itself. When its
+    capture ended inside a record, that record yields neither field and
+    `incomplete` is True; otherwise the summary has no `incomplete`.
+    Nothing else is copied: no program name, command line, unparsed row,
+    probe output, stderr or error. Entries keep observation order; each is
+    listed if the summary still fits HOLD_SUMMARY_LIMIT with it, and
+    `omitted` counts those that did not fit. Any other diagnostic has no
+    summary, so its attempt result is unchanged.
+    """
+    if type(diagnostic) is not dict:
+        return None
+    if diagnostic.get("probe") == "ps":
+        processes = diagnostic.get("processes")
+        processes = processes if type(processes) is list else []
+        summary, key = dict(probe="ps"), "holders"
+        entries = [_command_line_holder(p) for p in processes]
+    elif diagnostic.get("probe") == "lsof":
+        returncode = _summary_int(diagnostic.get("returncode"))
+        entries, incomplete = _lsof_observed(diagnostic.get("stdout"), returncode)
+        summary, key = dict(probe="lsof", returncode=returncode), "observed"
+        if incomplete:
+            # Before the byte cap, so every listing it allows still fits with the mark.
+            summary["incomplete"] = True
+    else:
+        return None
+    listed = []
+    for entry in entries:
+        if _summary_size({**summary, key: [*listed, entry],
+                          "omitted": len(entries) - len(listed) - 1}) <= HOLD_SUMMARY_LIMIT:
+            listed.append(entry)
+    return {**summary, key: listed, "omitted": len(entries) - len(listed)}
+
+
+def _preservation_hold_record(diagnostic: object) -> object:
+    """What preservation's process checks record of a hold's diagnostic.
+
+    A process hold's summary replaces its diagnostic, so the outcome file and
+    the attempt result, which carries that outcome, each hold that one
+    summary and nothing else of the diagnostic. A diagnostic with no summary
+    is recorded as it always was.
+    """
+    summary = _hold_summary(diagnostic)
+    return diagnostic if summary is None else summary
+
+
 def _attempt(directory: Path, registration: dict, terminal: dict, attempt: Path) -> dict:
     ident = terminal["identity"]
     primary = Path(ident["common_dir"]).parent
@@ -931,7 +1058,13 @@ def _attempt(directory: Path, registration: dict, terminal: dict, attempt: Path)
             entry = dict(source_index=0, path=str(target), source_identity=ident,
                 destination=str(attempt / "worktree"), action="PRESERVE_WORKTREE",
                 owner=OWNER, comparison_commit=base, useful_work=inventory)
-            outcome = fleet.apply_target(primary, entry, attempt, boundary, residual=True)
+            # Only preservation's own checks see a process hold during
+            # preservation, in the boundary's callback too. They record its
+            # diagnostic as its summary in the outcome's process checks, so
+            # the outcome file and this result, which carries that outcome,
+            # each hold that summary once.
+            outcome = fleet.apply_target(primary, entry, attempt, boundary, residual=True,
+                                         hold_record=_preservation_hold_record)
             if outcome["status"] == "MOVED":
                 return dict(state="COMPLETE", owner=OWNER, destination=entry["destination"],
                             source_absent=not os.path.lexists(target), outcome=outcome)
@@ -940,8 +1073,12 @@ def _attempt(directory: Path, registration: dict, terminal: dict, attempt: Path)
                         landing_owner=outcome.get("landing_owner"),
                         next_action="Verify captured preservation/terminal receipts; a started mutation is never replayed.")
     except (fleet.Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
-        return dict(state="PENDING", owner=OWNER, reason=str(exc),
-                    next_action="Resolve only this exact owner/identity/preservation hold; request fresh bounded authority if the budget is consumed.")
+        value = dict(state="PENDING", owner=OWNER, reason=str(exc),
+                     next_action="Resolve only this exact owner/identity/preservation hold; request fresh bounded authority if the budget is consumed.")
+        summary = _hold_summary(exc.diagnostic) if isinstance(exc, fleet.Hold) else None
+        if summary is not None:
+            value["hold_summary"] = summary
+        return value
 
 
 def complete_pending(directory: Path, *, delay: float = 2.0) -> dict:

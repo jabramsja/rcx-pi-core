@@ -1,0 +1,25 @@
+{
+  "wave_id": "workingrcx-lane-completion-hold-diagnostics-r6-2026-11-30",
+  "repeat_run_speedup_ratio": 1.032097,
+  "parity_diff_count": 3,
+  "net_host_semantic_delta": 0,
+  "step_growth_slope": 0.256413,
+  "repeat_run_raw_seconds": [
+    0.264643,
+    0.256413
+  ],
+  "step_growth_points": [
+    {
+      "step": 1,
+      "elapsed_seconds": 0.264643
+    },
+    {
+      "step": 2,
+      "elapsed_seconds": 0.521056
+    }
+  ],
+  "parity_diff_source": "tools/checks/check_js_debt.sh",
+  "collection_timestamp_utc": "2026-11-30T19:21:05Z",
+  "collector_version": "2.3.0",
+  "comparison_commit": "537bada37375040b7b385c599d918be401e18793"
+}

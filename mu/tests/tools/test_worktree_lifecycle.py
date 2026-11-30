@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -21,7 +22,8 @@ from mu.tools.executors import workingrcx_fleet_apply as fleet
 from tests.repo_root import REPO_ROOT
 from mu.tests.tools.test_workingrcx_fleet_apply import (
     fleet as retirement_fleet, retirement_fixture,
-    apply as retirement_apply, fixture_lsof, require_system_lsof)
+    apply as retirement_apply, fixture_lsof, require_system_lsof,
+    answer_probe, PROCESS_PROBE, EMULATED_PROBE_PID, record_real_probe, rendered_observation, observed_rows)
 
 
 def fixture_identity(lane, kind):
@@ -2200,3 +2202,978 @@ def test_commit_closeout_and_bridge_config_are_durable_before_retirement(native_
         assert (Path(value["destination"]) / ".agent_bus/receipt.json").read_bytes() == receipt_before
     assert lifecycle.complete_pending(directory, delay=0) == value
     assert (directory / "closeout.json").read_bytes() == saved
+
+
+def hold_summary_size(summary):
+    """The plan's measure: JSON with "," and ":" separators, every non-ASCII character escaped."""
+    return len(json.dumps(summary, separators=(",", ":"), ensure_ascii=True).encode("ascii"))
+
+
+def persisted_summaries(value):
+    """Every hold summary a persisted record holds, wherever it is in it, in document order.
+
+    In these records only a hold summary has an omitted count.
+    """
+    if type(value) is dict:
+        if "omitted" in value:
+            return [value]
+        return [summary for child in value.values() for summary in persisted_summaries(child)]
+    if type(value) is list:
+        return [summary for child in value for summary in persisted_summaries(child)]
+    return []
+
+
+def held_records(directory):
+    """Each attempt's result file, then the completion record, as persisted.
+
+    Every record holds at most one hold summary, so all it persists of a
+    hold's diagnostic is within the byte cap.
+    """
+    attempts = sorted(directory.glob("attempt-*"))
+    assert [p.name for p in attempts] == [f"attempt-{n}" for n in range(1, lifecycle.MAX_ATTEMPTS + 1)]
+    records = [json.loads((p / "result.json").read_bytes()) for p in attempts] + [
+        json.loads((directory / "completion.json").read_bytes())]
+    for record in records:
+        summaries = persisted_summaries(record)
+        assert len(summaries) <= 1 and sum(map(hold_summary_size, summaries)) <= 4096, record
+    return records
+
+
+def files_naming(directory, *texts):
+    """Every file the completion wrote under its record holding any text, raw or JSON-escaped."""
+    forms = {form for text in texts for form in (text.encode(), json.dumps(text)[1:-1].encode())}
+    return sorted(str(p) for p in directory.rglob("*")
+                  if p.is_file() and any(form in p.read_bytes() for form in forms))
+
+
+def test_command_line_hold_persists_each_holders_identity_but_no_command_line(native_lane):
+    primary, lane, _, env = native_lane
+    log = lane / ".agent_bus" / "hold-summary-holder.log"
+    with live_log_tail(log, primary, env) as reader:
+        observed = observed_process_identity(reader.pid)
+        assert observed["command"] == "tail -f " + str(log) and observed["ppid"] == os.getpid()
+        directory = register_from_exited_owner(lane, env, status="success")
+        result = lifecycle.complete_pending(directory, delay=0)
+        assert reader.poll() is None
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Active process references target identity", result
+    # The real holder, as the deciding observation identified it; never the caller.
+    expected = dict(probe="ps", omitted=0, holders=[dict(
+        pid=reader.pid, ppid=os.getpid(), started=observed["started"], matched=dict(path=str(lane)))])
+    for record in held_records(directory):
+        assert record["state"] in {"PENDING", "ESCALATED"} and record["hold_summary"] == expected, record
+        assert hold_summary_size(record["hold_summary"]) <= 4096
+    assert result["hold_summary"] == expected
+    # No file the completion wrote holds the holder's command line or its argument.
+    assert files_naming(directory, observed["command"], log.name) == []
+
+
+def test_lsof_hold_persists_return_code_and_observed_pairs_but_no_raw_output(native_lane):
+    primary, lane, _, env = native_lane
+    marker = "raw-lsof-field-marker"
+    stdout = (f"p4242\nctail\nf3\nar\ntREG\nD0x1000004\ni42\nn{lane}/{marker}-read.log\n"
+              f"p4343\ncvim\nf5\naw\ntREG\nD0x1000004\ni43\nn{lane}/{marker}-write.log\n")
+    Path(env["RCX_TEST_LSOF_RESPONSE"]).write_text(json.dumps(dict(returncode=1, stdout=stdout, stderr="")))
+    directory = register_from_exited_owner(lane, env, status="success")
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Open target files/processes or uncertain lsof evidence", result
+    expected = dict(probe="lsof", returncode=1, omitted=0,
+                    observed=[dict(pid=4242, command_name="tail"), dict(pid=4343, command_name="vim")])
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+        assert hold_summary_size(record["hold_summary"]) <= 4096
+    assert result["hold_summary"] == expected
+    # Descriptor, access, type, device, inode and name fields never reach a file.
+    assert files_naming(directory, stdout, marker, "D0x1000004") == []
+
+
+@pytest.mark.parametrize("probe", ["timeout-partial", "unavailable", "warning-only"])
+def test_inconclusive_lsof_hold_persists_only_what_it_observed(native_lane, monkeypatch, probe):
+    primary, lane, _, env = native_lane
+    marker = "raw-inconclusive-lsof-marker"
+    directory = register_from_exited_owner(lane, env, status="success")
+    if probe == "warning-only":
+        # A return code, but no pid observed.
+        stderr = f"lsof: WARNING: can't stat() smbfs file system /{marker}\n"
+        Path(env["RCX_TEST_LSOF_RESPONSE"]).write_text(json.dumps(dict(returncode=1, stdout="", stderr=stderr)))
+        raw = [stderr]
+        expected = dict(probe="lsof", returncode=1, observed=[], omitted=0)
+    else:
+        # No return code: the probe timed out with partial output, or never started.
+        partial = f"p4242\nctail\nf3\nar\nn{lane}/{marker}"
+        real_run = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if command[:1] != ["lsof"]:
+                return real_run(command, *args, **kwargs)
+            if probe == "unavailable":
+                raise FileNotFoundError(f"lsof unavailable: {marker}")
+            raise subprocess.TimeoutExpired(command, 30, output=partial.encode(), stderr=marker.encode())
+
+        monkeypatch.setattr(subprocess, "run", run)
+        raw = [partial, "-FpcfatDin", "timed out"]
+        expected = dict(probe="lsof", returncode=None, omitted=0, observed=[])
+        if probe == "timeout-partial":
+            # The partial output ends inside holder 4242's file-name field, after its pid and
+            # command-name fields ended: that unfinished record yields neither field, and the
+            # lsof evidence is marked incomplete.
+            expected["incomplete"] = True
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Open target files/processes or uncertain lsof evidence", result
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+    assert result["hold_summary"] == expected
+    # Raw output, stderr, the probe's error and its own argv never reach a file.
+    assert files_naming(directory, marker, *raw) == []
+
+
+def deliver_lsof_capture(monkeypatch, tmp_path, env, how, captured):
+    """Make every lsof probe capture exactly `captured`, ended as `how` says; returns the return code it reports.
+
+    "timeout": the probe times out, and subprocess.run reports the output so far.
+    "killed": a real probe writes the output, then is killed by SIGKILL.
+    "exited": the probe writes the output, then exits by itself with status 1.
+    "succeeded": the probe writes the output, then exits by itself with status 0.
+    "failed": the probe writes the output, then exits by itself with status 2,
+    a status process_idle never accepts from lsof.
+    The killed probe's program and output live beside the lane, never in it.
+    """
+    if how == "timeout":
+        real_run = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if command[:1] != ["lsof"]:
+                return real_run(command, *args, **kwargs)
+            raise subprocess.TimeoutExpired(command, 30, output=captured.encode(), stderr=b"")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        return None
+    response = Path(env["RCX_TEST_LSOF_RESPONSE"])
+    status = {"succeeded": 0, "exited": 1, "failed": 2}.get(how)
+    if status is not None:
+        response.write_text(json.dumps(dict(returncode=status, stdout=captured, stderr="")))
+        return status
+    output, program = tmp_path / "cut-lsof-output", tmp_path / "cut-lsof"
+    output.write_bytes(captured.encode())
+    program.write_text(f"#!/bin/sh\ncat {shlex.quote(str(output))}\nkill -KILL $$\n")
+    program.chmod(0o700)
+    response.write_text(json.dumps(dict(executable=str(program))))
+    return -int(signal.SIGKILL)
+
+
+def lsof_holder_record(lane, marker, pid, command_name):
+    """One complete lsof -F holder record: its pid and command-name fields, then one read descriptor in the lane."""
+    return f"p{pid}\nc{command_name}\nf3\nar\ntREG\nD0x1000004\ni{pid}\nn{lane}/{marker}.log\n"
+
+
+def lsof_record_cut_inside_file_name(lane, marker, pid, command_name):
+    """lsof_holder_record as a capture cut inside its file-name field, after the marker: every other field ended."""
+    record = lsof_holder_record(lane, marker, pid, command_name)
+    return record[:record.rindex(marker) + len(marker)]
+
+
+@pytest.mark.parametrize("how", ["timeout", "killed", "exited", "failed"])
+@pytest.mark.parametrize("case", ["inside-pid", "inside-command-name", "inside-file-name",
+                                  "complete-then-inside-pid", "complete-then-inside-command-name",
+                                  "complete-then-inside-file-name"])
+def test_lsof_capture_cut_inside_a_holder_field_persists_neither_field_of_that_record(
+        native_lane, monkeypatch, tmp_path, case, how):
+    primary, lane, _, env = native_lane
+    marker = "raw-cut-lsof-marker"
+    complete = lsof_holder_record(lane, marker, 4242, "tail")
+    cut_file_name = lsof_record_cut_inside_file_name(lane, marker, 5187, "worker")
+    # Each capture ends inside a field of holder 5187, whose command name is worker:
+    # after p51 of its pid field, after cwo of its command-name field, or inside the
+    # file-name field of its open file, once its pid and command-name fields ended.
+    # Output that ends inside a field is cut even when the probe exits by itself.
+    captured, listed = {
+        "inside-pid": ("p51", []),
+        "inside-command-name": ("p5187\ncwo", []),
+        "inside-file-name": (cut_file_name, []),
+        "complete-then-inside-pid": (complete + "p51", [dict(pid=4242, command_name="tail")]),
+        "complete-then-inside-command-name": (complete + "p5187\ncwo", [dict(pid=4242, command_name="tail")]),
+        "complete-then-inside-file-name": (complete + cut_file_name, [dict(pid=4242, command_name="tail")]),
+    }[case]
+    directory = register_from_exited_owner(lane, env, status="success")
+    returncode = deliver_lsof_capture(monkeypatch, tmp_path, env, how, captured)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Open target files/processes or uncertain lsof evidence", result
+    # The complete record before the cut keeps its pair, within the byte cap. The
+    # unfinished record yields neither its pid nor its command name, whole or partial,
+    # is no holder the cap omitted, and marks the lsof evidence incomplete.
+    expected = dict(probe="lsof", returncode=returncode, observed=listed, omitted=0, incomplete=True)
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+        assert hold_summary_size(record["hold_summary"]) <= lifecycle.HOLD_SUMMARY_LIMIT
+    assert result["hold_summary"] == expected
+    assert files_naming(directory, marker, "D0x1000004") == []
+
+
+@pytest.mark.parametrize("how", ["timeout", "killed", "exited", "succeeded", "failed"])
+@pytest.mark.parametrize("case", ["after-pid", "after-command-name", "after-descriptor", "after-file-name"])
+def test_lsof_capture_ended_between_fields_lists_each_holder_record_it_completed(
+        native_lane, monkeypatch, tmp_path, case, how):
+    primary, lane, _, env = native_lane
+    marker = "raw-ended-lsof-marker"
+    # Each capture ends right after a newline in holder 5187's record: after its pid
+    # field, after its command-name field too, after the descriptor field that begins
+    # its one open file, or after the file-name field that ends that file.
+    captured = lsof_holder_record(lane, marker, 4242, "tail") + {
+        "after-pid": "p5187\n", "after-command-name": "p5187\ncworker\n",
+        "after-descriptor": "p5187\ncworker\nf3\n",
+        "after-file-name": lsof_holder_record(lane, marker, 5187, "worker")}[case]
+    directory = register_from_exited_owner(lane, env, status="success")
+    returncode = deliver_lsof_capture(monkeypatch, tmp_path, env, how, captured)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Open target files/processes or uncertain lsof evidence", result
+    # Holder 5187's record began, so holder 4242's record before it is complete and keeps its pair.
+    listed = [dict(pid=4242, command_name="tail")]
+    expected = dict(probe="lsof", returncode=returncode, observed=listed, omitted=0)
+    if how in ("exited", "succeeded") and case == "after-file-name":
+        # lsof exited by itself with 1 or 0, the return codes process_idle accepts from it,
+        # right after the name field that ends a file: it finished its output there, and
+        # so holder 5187's record, which keeps its pair.
+        listed.append(dict(pid=5187, command_name="worker"))
+    else:
+        # lsof never finishes its output after a pid, command-name or descriptor field,
+        # and a probe that was stopped, or exited with any other status, never showed
+        # that it finished: more of holder 5187's fields could have followed. That record
+        # yields neither field, however many of them ended, and the lsof evidence is
+        # marked incomplete.
+        expected["incomplete"] = True
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+    assert result["hold_summary"] == expected
+    assert files_naming(directory, marker, "D0x1000004") == []
+
+
+@pytest.mark.parametrize("how", ["timeout", "killed", "exited", "failed"])
+@pytest.mark.parametrize("cut", ["after-pid", "inside-command-name", "inside-file-name"])
+def test_lsof_pairs_before_an_unfinished_record_fill_the_byte_cap_and_count_only_complete_records(
+        native_lane, monkeypatch, tmp_path, cut, how):
+    primary, lane, _, env = native_lane
+    marker = "raw-near-limit-cut-lsof-marker"
+    # The last record ends right after its pid field, where lsof never finishes its
+    # output, or is cut inside its command-name field, or inside its file-name field
+    # once its pid and command-name fields ended.
+    unfinished = {"after-pid": "p5187\n", "inside-command-name": "p5187\ncwo",
+                  "inside-file-name": lsof_record_cut_inside_file_name(lane, marker, 5187, "worker")}[cut]
+    captured = "".join(lsof_holder_record(lane, marker, 10000 + n, "tail") for n in range(400)) + unfinished
+    entries = [dict(pid=10000 + n, command_name="tail") for n in range(400)]
+    directory = register_from_exited_owner(lane, env, status="success")
+    returncode = deliver_lsof_capture(monkeypatch, tmp_path, env, how, captured)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    summary = result["hold_summary"]
+    listed = summary["observed"]
+    assert {key: value for key, value in summary.items() if key not in {"observed", "omitted"}} == dict(
+        probe="lsof", returncode=returncode, incomplete=True)
+    assert lifecycle.HOLD_SUMMARY_LIMIT == 4096
+    # Listing every complete record would exceed 4096 bytes, so the cap is reached.
+    assert hold_summary_size({**summary, "observed": entries, "omitted": 0}) > 4096
+    assert hold_summary_size(summary) <= 4096
+    # The listed pairs are the first complete records, in observation order. The count
+    # covers only complete records left out: the unfinished record is not one of them.
+    assert listed and listed == entries[:len(listed)]
+    assert summary["omitted"] == len(entries) - len(listed) > 0
+    # Nothing left out would still have fitted beside the mark.
+    for entry in entries[len(listed):]:
+        assert hold_summary_size({**summary, "observed": [*listed, entry], "omitted": summary["omitted"] - 1}) > 4096
+    assert all(record["hold_summary"] == summary for record in held_records(directory))
+    assert files_naming(directory, marker) == []
+
+
+def emulated_observation(lane, holders):
+    """process_idle's ps observation: launchd, this caller naming the lane, the holders, then the probe.
+
+    Holders are entries as rendered_observation takes them.
+    """
+    stdout = rendered_observation([(1, 0, "Sun Nov 15 00:01:46 2026", "/sbin/launchd"),
+                                   (os.getpid(), 1, "Sat Nov 28 01:59:00 2026", f"python3 -m pytest {lane}"),
+                                   *holders,
+                                   (EMULATED_PROBE_PID, os.getpid(), "Sat Nov 28 02:00:00 2026",
+                                    " ".join(PROCESS_PROBE))])
+    return lambda: (0, stdout, b"")
+
+
+def record_ps_observations(monkeypatch):
+    """Every ps argv started from now on, each started as it would be.
+
+    subprocess.run starts its process through subprocess.Popen too, so one
+    wrapper sees every start. Install it after any subclassing Popen patch.
+    """
+    calls, previous = [], subprocess.Popen
+
+    def popen(args, *positional, **kwargs):
+        if type(args) in (list, tuple) and list(args[:1]) == ["ps"]:
+            calls.append(list(args))
+        return previous(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return calls
+
+
+def ps_selecting(calls, pids):
+    """The recorded ps observations that select any of pids: an observation of a holder after its hold."""
+    pids = {str(pid) for pid in pids}
+    return [argv for argv in calls
+            if any(flag == "-p" and set(value.split(",")) & pids for flag, value in zip(argv, argv[1:]))]
+
+
+@pytest.mark.parametrize("case", ["many-holders", "long-matched-value", "many-lsof-pairs"])
+def test_hold_summary_stays_within_its_byte_cap_and_counts_omitted_holders(native_lane, monkeypatch, case):
+    primary, lane, _, env = native_lane
+    directory = register_from_exited_owner(lane, env, status="success")
+    started = "Sat Nov 28 02:00:01 2026"
+    # Real identity values are far shorter than the cap; this one is longer.
+    long_value = "b" * 5000
+    rows = []
+    if case == "many-holders":
+        rows = [(5000 + n, 4000 + n, started, f"/usr/bin/tail -n 0 -f {lane}/.agent_bus/holder-{n:03d}.log")
+                for n in range(60)]
+        entries = [dict(pid=5000 + n, ppid=4000 + n, started=started, matched=dict(path=str(lane)))
+                   for n in range(60)]
+        raw = ["/usr/bin/tail -n 0 -f", "holder-000.log"]
+    elif case == "long-matched-value":
+        rows = [(5001, 4001, started, f"git fetch origin {long_value}"),
+                (5002, 4002, started, f"/usr/bin/tail -n 0 -f {lane}/.agent_bus/holder.log"),
+                (5003, 4003, started, f"git log {long_value} -- {lane}")]
+        entries = [dict(pid=5001, ppid=4001, started=started, matched=dict(branch=long_value)),
+                   dict(pid=5002, ppid=4002, started=started, matched=dict(path=str(lane))),
+                   dict(pid=5003, ppid=4003, started=started, matched=dict(path=str(lane), branch=long_value))]
+        raw = [long_value, "git fetch origin", "holder.log"]
+    else:
+        marker = "raw-lsof-pair-marker"
+        Path(env["RCX_TEST_LSOF_RESPONSE"]).write_text(json.dumps(dict(returncode=1, stderr="", stdout="".join(
+            f"p{10000 + n}\nctail\nf3\nar\nn{lane}/{marker}\n" for n in range(400)))))
+        entries = [dict(pid=10000 + n, command_name="tail") for n in range(400)]
+        raw = [marker]
+    real_idle, raised = fleet.process_idle, []
+
+    def recorded(ident, **kwargs):
+        # The long case runs the real check against an identity naming the long value.
+        if case == "long-matched-value":
+            ident = dict(ident, branch="refs/heads/" + long_value)
+        try:
+            return real_idle(ident, **kwargs)
+        except fleet.Hold as exc:
+            raised.append((exc.diagnostic, deepcopy(exc.diagnostic)))
+            raise
+
+    monkeypatch.setattr(fleet, "process_idle", recorded)
+    if case != "many-lsof-pairs":
+        answer_probe(monkeypatch, emulated_observation(lane, rows))
+    ps_calls = record_ps_observations(monkeypatch)
+    result = lifecycle.complete_pending(directory, delay=0)
+    # Each summary names its holders from the observation that decided the hold; none is observed again.
+    assert ps_selecting(ps_calls, [row[0] for row in rows]) == []
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    summary = result["hold_summary"]
+    key = "observed" if case == "many-lsof-pairs" else "holders"
+    listed = summary[key]
+    assert lifecycle.HOLD_SUMMARY_LIMIT == 4096
+    # Listing every entry would exceed 4096 bytes, so the cap is reached.
+    assert hold_summary_size({**summary, key: entries, "omitted": 0}) > 4096
+    assert hold_summary_size(summary) <= 4096
+    # Listed entries are exact and keep observation order; the count covers every other one.
+    assert listed and listed == [entry for entry in entries if entry in listed]
+    assert summary["omitted"] == len(entries) - len(listed) > 0
+    # Nothing left out would still have fitted.
+    for entry in entries:
+        if entry not in listed:
+            assert hold_summary_size({**summary, key: [*listed, entry], "omitted": summary["omitted"] - 1}) > 4096
+    if case == "long-matched-value":
+        assert listed == [entries[1]] and summary["omitted"] == 2
+    else:
+        assert listed == entries[:len(listed)]
+    if case != "many-lsof-pairs":
+        # This caller's own row names the lane, and stays excluded.
+        assert os.getpid() not in {holder["pid"] for holder in listed}
+    assert all(record["hold_summary"] == summary for record in held_records(directory))
+    # The in-memory diagnostic keeps every full command line or raw output, unchanged.
+    assert len(raised) == lifecycle.MAX_ATTEMPTS and all(value == saved for value, saved in raised)
+    if case == "many-lsof-pairs":
+        assert all(marker in value["stdout"] for value, _ in raised)
+    else:
+        assert all([p["pid"] for p in value["processes"]] == [row[0] for row in rows] and
+                   [p["command"] for p in value["processes"]] == [row[3] for row in rows] for value, _ in raised)
+    assert files_naming(directory, *raw) == []
+
+
+@pytest.mark.parametrize("case", ["spaced-path", "spaced-relative-path", "relative-path", "dot-relative-path",
+                                  "name", "label", "argument-in-argv0s-place", "trailing-slash", "long"])
+def test_persisted_command_line_holder_carries_no_program_name_or_command_text(native_lane, monkeypatch, tmp_path,
+                                                                               case):
+    primary, lane, _, env = native_lane
+    directory = register_from_exited_owner(lane, env, status="success")
+    started = "Sat Nov 28 02:00:01 2026"
+    programs = tmp_path / "programs"
+    arguments = f"-f {lane}/.agent_bus/rcx-holder-argument.log"
+    # ps joins argv with spaces, so a command's first word may be a path holding
+    # spaces, a relative path, a bare name, a label or, for an empty argv[0] on
+    # macOS, an argument: none of them reliably names the holder's program.
+    argv0 = {
+        "spaced-path": f"{programs}/Mac HD/bin/rcx-holder-program",
+        "spaced-relative-path": "Mac HD/bin/rcx-holder-program",
+        "relative-path": "bin/rcx-holder-program",
+        "dot-relative-path": "./rcx-holder-program",
+        "name": "rcx-holder-program",
+        "label": "rcx holder label",
+        # For an empty argv[0], macOS ps shows the arguments after it, then the
+        # first environment entry.
+        "argument-in-argv0s-place": "",
+        "trailing-slash": f"{programs}/rcx-holder-program/",
+        "long": "/" + "x" * 4096 + "/rcx-holder-program",
+    }[case]
+    command = f"{argv0} {arguments}" if argv0 else f"{arguments} RCX_SECRET_MARKER=value"
+    answer_probe(monkeypatch, emulated_observation(lane, [(4242, 4141, started, command)]))
+    ps_calls = record_ps_observations(monkeypatch)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Active process references target identity", result
+    # The holder persists by its pid, parent pid, start time and matched value only.
+    expected = dict(probe="ps", omitted=0, holders=[dict(
+        pid=4242, ppid=4141, started=started, matched=dict(path=str(lane)))])
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+    assert result["hold_summary"] == expected
+    # The deciding observation names the holder; nothing observes it again.
+    assert ps_selecting(ps_calls, [4242]) == []
+    # No file the completion wrote holds the command, its arguments, a program
+    # name or directory it shows, or the environment entry ps showed.
+    assert files_naming(directory, command, arguments, "rcx-holder-program", "rcx holder label", "Mac HD",
+                        "rcx-holder-argument.log", "RCX_SECRET_MARKER", str(programs)) == []
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029"], ids=["line-separator", "paragraph-separator"])
+def test_unrelated_text_after_a_line_separator_does_not_hold_an_idle_lane(native_lane, monkeypatch, separator):
+    primary, lane, _, env = native_lane
+    # ps shows these separators in an argument as they are, and the decision has
+    # always read the text after one as a row: here digits, then a word that
+    # names nothing of the lane. The process check passes as it always did.
+    unrelated = (4242, 4141, "Sat Nov 28 02:00:01 2026", f"python3 notes{separator}2026 review")
+    answer_probe(monkeypatch, emulated_observation(lane, [unrelated]))
+    directory = register_from_exited_owner(lane, env, status="success")
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "COMPLETE", result
+    assert len(list(directory.glob("attempt-*/claim.json"))) == 1
+    assert not lane.exists() and "hold_summary" not in result
+
+
+def test_holder_named_only_after_a_line_separator_is_summarized_as_the_observed_process(native_lane, monkeypatch):
+    primary, lane, _, env = native_lane
+    directory = register_from_exited_owner(lane, env, status="success")
+    started = "Sat Nov 28 02:00:01 2026"
+    # The holder's own argument, after a line separator, reads as launchd's row
+    # naming the lane. That text is the holder's: ps observed no other process.
+    command = (f"cat - rcx-separator-marker\u2028    1     0 Sun Nov 15 00:01:46 2026 "
+               f"tail -f {lane}/.agent_bus/separator-holder.log")
+    answer_probe(monkeypatch, emulated_observation(lane, [(4242, 4141, started, command)]))
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert result["reason"] == "Active process references target identity", result
+    # The summary names the observed holder, never launchd, whose row its text imitates.
+    expected = dict(probe="ps", omitted=0, holders=[dict(
+        pid=4242, ppid=4141, started=started, matched=dict(path=str(lane)))])
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+    assert files_naming(directory, command, "rcx-separator-marker", "separator-holder.log") == []
+
+
+def test_real_holder_whose_argv0_holds_a_space_persists_no_program_name(native_lane, tmp_path):
+    primary, lane, _, env = native_lane
+    tail = shutil.which("tail")
+    assert tail
+    program = tmp_path / "odd dir" / "rcx-spaced-tail"
+    program.parent.mkdir()
+    program.symlink_to(tail)
+    log = lane / ".agent_bus" / "spaced-holder.log"
+    log.write_text("reader ready\n")
+    reader = subprocess.Popen([str(program), "-f", str(log)], cwd=primary, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert select.select([reader.stdout], [], [], 10)[0]
+        assert reader.stdout.readline().strip() == "reader ready"
+        observed = observed_process_identity(reader.pid)
+        # ps joins argv with spaces, so argv[0]'s own space looks like a separator.
+        assert observed["command"] == f"{program} -f {log}" and " " in str(program)
+        directory = register_from_exited_owner(lane, env, status="success")
+        result = lifecycle.complete_pending(directory, delay=0)
+        assert reader.poll() is None
+    finally:
+        reader.terminate()
+        reader.communicate(timeout=10)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    # The holder persists by its pid, parent pid, start time and matched value only.
+    expected = dict(probe="ps", omitted=0, holders=[dict(
+        pid=reader.pid, ppid=os.getpid(), started=observed["started"], matched=dict(path=str(lane)))])
+    for record in held_records(directory):
+        assert record["hold_summary"] == expected, record
+    # No file holds its command line, its program's name or directory, or its argument.
+    assert files_naming(directory, observed["command"], program.name, "odd dir", log.name) == []
+
+
+class ExitingHolder:
+    """A real holder that exits normally right after the process check it holds.
+
+    cat copies its input, then a file beside the lane whose path names the
+    lane, and exits 0 once its input closes, as a short-lived reader does.
+    It starts from cwd when one is given. Each start is observed
+    independently while the holder runs.
+    """
+
+    def __init__(self, lane, program, cwd=None):
+        self.file = lane.parent / (lane.name + "-exiting-holder.log")
+        self.file.write_text("holder\n")
+        self.program, self.cwd, self.process, self.observed, self.exits = str(program), cwd, None, [], []
+
+    def start(self):
+        assert self.process is None
+        self.process = subprocess.Popen([self.program, "-", str(self.file)], cwd=self.cwd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.observed.append(observed_process_identity(self.process.pid))
+
+    def finish(self):
+        # Closing its input lets the holder finish by itself; communicate reaps it.
+        if self.process is not None:
+            _, stderr = self.process.communicate(timeout=10)
+            self.exits.append((self.process.returncode, stderr))
+            self.process = None
+
+
+@pytest.mark.parametrize("where", ["attempt-check", "preservation-admission"])
+@pytest.mark.parametrize("launch", ["path", "spaced-path", "relative-path", "spaced-relative-path"])
+def test_holder_that_exits_normally_keeps_the_identity_its_deciding_observation_gave(
+        native_lane, monkeypatch, tmp_path, where, launch):
+    primary, lane, _, env = native_lane
+    cat = shutil.which("cat")
+    assert cat and os.path.isabs(cat)
+    program, cwd, unnamed = cat, None, [cat]
+    if launch in {"spaced-path", "spaced-relative-path"}:
+        # ps joins argv with spaces, so argv[0]'s own space looks like a separator.
+        spaced = tmp_path / "odd dir" / "cat"
+        spaced.parent.mkdir()
+        spaced.symlink_to(cat)
+        program, unnamed = spaced, [str(spaced.parent)]
+        if launch == "spaced-relative-path":
+            # Run as "odd dir/cat" from tmp_path, which no process observation records.
+            program, cwd, unnamed = "odd dir/cat", tmp_path, ["odd dir"]
+    elif launch == "relative-path":
+        # Run as ./cat from its own directory, which no process observation records.
+        program, cwd, unnamed = "./cat", os.path.dirname(cat), ["./cat"]
+    holder = ExitingHolder(lane, program, cwd=cwd)
+    directory = register_from_exited_owner(lane, env, status="success")
+    real_apply, real_idle, state = fleet.apply_target, fleet.process_idle, dict(inside=False, checks=0)
+
+    def apply_target(*args, **kwargs):
+        state.update(inside=True, checks=0)
+        try:
+            return real_apply(*args, **kwargs)
+        finally:
+            state["inside"] = False
+
+    def process_idle(ident, **kwargs):
+        # The holder runs for one check per attempt: the attempt's own, or preservation's first.
+        if state["inside"]:
+            state["checks"] += 1
+        holds = state["inside"] and state["checks"] == 1 if where == "preservation-admission" else not state["inside"]
+        if not holds:
+            return real_idle(ident, **kwargs)
+        try:
+            holder.start()
+            return real_idle(ident, **kwargs)
+        finally:
+            # The holder exits by itself before its hold reaches the attempt's summary.
+            holder.finish()
+
+    monkeypatch.setattr(fleet, "apply_target", apply_target)
+    monkeypatch.setattr(fleet, "process_idle", process_idle)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    # Every holder exited normally, and was reaped, before its hold was summarized.
+    assert holder.exits == [(0, b"")] * lifecycle.MAX_ATTEMPTS
+    attempts = sorted(directory.glob("attempt-*"))
+    assert len(attempts) == len(holder.observed) == lifecycle.MAX_ATTEMPTS
+    for attempt, observed in zip(attempts, holder.observed):
+        assert observed["command"] == f"{program} - {holder.file}" and observed["ppid"] == os.getpid()
+        expected = dict(probe="ps", omitted=0, holders=[dict(
+            pid=observed["pid"], ppid=os.getpid(), started=observed["started"], matched=dict(path=str(lane)))])
+        record = json.loads((attempt / "result.json").read_bytes())
+        assert record["reason"] == "Active process references target identity", record
+        # Each record holds the hold's one summary: in hold_summary for the
+        # attempt's own check, in the outcome its result carries for preservation's.
+        assert persisted_summaries(record) == [expected], record
+        if where == "preservation-admission":
+            outcome = json.loads((attempt / "outcome.json").read_bytes())
+            assert outcome["status"] == "HOLD" and outcome["process_checks"] == [expected], outcome
+            assert record["outcome"] == outcome and "hold_summary" not in record, record
+        else:
+            assert record["hold_summary"] == expected, record
+    final = json.loads((directory / "completion.json").read_bytes())
+    assert final == result and persisted_summaries(final) == [expected], final
+    assert ("hold_summary" in final) == (where == "attempt-check"), final
+    # No file holds a holder's command line, the file it read, or its path argv[0] in full.
+    assert files_naming(directory, *(o["command"] for o in holder.observed), holder.file.name, *unnamed) == []
+
+
+def test_probe_that_decides_a_hold_is_summarized_after_it_exits(native_lane, monkeypatch):
+    primary, lane, _, env = native_lane
+    directory = register_from_exited_owner(lane, env, status="success")
+    real_idle, observations = fleet.process_idle, []
+
+    def process_idle(ident, **kwargs):
+        # A branch named after the probe's own columns: the probe's own row decides the hold.
+        return real_idle(dict(ident, branch="refs/heads/pid=,command="), **kwargs)
+
+    monkeypatch.setattr(fleet, "process_idle", process_idle)
+    record_real_probe(monkeypatch, observations)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    assert len(observations) == lifecycle.MAX_ATTEMPTS
+    for attempt, observation in zip(sorted(directory.glob("attempt-*")), observations):
+        # The probe's own row in its observation; the probe has exited by the time its hold is summarized.
+        own = observed_rows(observation["stdout"])[observation["pid"]]
+        assert own["command"] == " ".join(PROCESS_PROBE), own
+        record = json.loads((attempt / "result.json").read_bytes())
+        assert record["reason"] == "Active process references target identity", record
+        assert dict(pid=observation["pid"], ppid=os.getpid(), started=own["started"],
+                    matched=dict(branch="pid=,command=")) in record["hold_summary"]["holders"], record
+
+
+class PreservationHolder:
+    """Real tails, one at a time, whose argv names the lane through a file beside it.
+
+    The file is outside the lane, so lane content and descriptors stay as
+    preservation admitted them.
+    """
+
+    def __init__(self, lane, primary, env):
+        self.log = lane.parent / (lane.name + "-preservation-holder.log")
+        self.log.write_text("reader ready\n")
+        self.primary, self.env, self.reader, self.observed = primary, env, None, []
+
+    def start(self):
+        assert self.reader is None
+        self.reader = subprocess.Popen(["tail", "-f", str(self.log)], cwd=self.primary, env=self.env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert select.select([self.reader.stdout], [], [], 10)[0]
+        assert self.reader.stdout.readline().strip() == "reader ready"
+        self.observed.append(observed_process_identity(self.reader.pid))
+
+    def stop(self):
+        if self.reader is not None:
+            self.reader.terminate()
+            self.reader.communicate(timeout=10)
+            self.reader = None
+
+
+def hold_at_preservation_check(monkeypatch, check, start, stop):
+    """Make only the check-th process check of each preservation see start()'s evidence.
+
+    Each attempt checks processes itself before preservation; every check
+    outside fleet.apply_target first runs stop(). Returns each hold's
+    in-memory diagnostic with a copy taken when it was raised.
+    """
+    real_apply, real_idle = fleet.apply_target, fleet.process_idle
+    state, raised = dict(inside=False, count=0), []
+
+    def apply_target(*args, **kwargs):
+        state.update(inside=True, count=0)
+        try:
+            return real_apply(*args, **kwargs)
+        finally:
+            state["inside"] = False
+
+    def process_idle(ident, **kwargs):
+        if not state["inside"]:
+            stop()
+        else:
+            state["count"] += 1
+            if state["count"] == check:
+                start()
+        try:
+            return real_idle(ident, **kwargs)
+        except fleet.Hold as exc:
+            raised.append((exc.diagnostic, deepcopy(exc.diagnostic)))
+            raise
+
+    monkeypatch.setattr(fleet, "apply_target", apply_target)
+    monkeypatch.setattr(fleet, "process_idle", process_idle)
+    return raised
+
+
+@pytest.mark.parametrize("check", [1, 3, 4], ids=["admission", "after-checkout-sync", "terminal-move-callback"])
+def test_command_line_hold_during_preservation_persists_only_its_summary(native_lane, monkeypatch, check):
+    primary, lane, _, env = native_lane
+    holder = PreservationHolder(lane, primary, env)
+    directory = register_from_exited_owner(lane, env, status="success")
+    raised = hold_at_preservation_check(monkeypatch, check, holder.start, holder.stop)
+    try:
+        result = lifecycle.complete_pending(directory, delay=0)
+        assert holder.reader is not None and holder.reader.poll() is None
+    finally:
+        holder.stop()
+    # A hold after checkout synchronization has started preparation: one escalated attempt.
+    incomplete = check == 3
+    attempts = sorted(directory.glob("attempt-*"))
+    assert len(attempts) == len(holder.observed) == (1 if incomplete else lifecycle.MAX_ATTEMPTS), result
+    for attempt, observed in zip(attempts, holder.observed):
+        assert observed["command"] == "tail -f " + str(holder.log) and observed["ppid"] == os.getpid()
+        expected = dict(probe="ps", omitted=0, holders=[dict(
+            pid=observed["pid"], ppid=os.getpid(), started=observed["started"], matched=dict(path=str(lane)))])
+        outcome = json.loads((attempt / "outcome.json").read_bytes())
+        record = json.loads((attempt / "result.json").read_bytes())
+        assert outcome["status"] == ("INCOMPLETE" if incomplete else "HOLD"), outcome
+        assert record["state"] == ("ESCALATED" if incomplete else "PENDING") and record["outcome"] == outcome
+        # Each earlier check passed and is recorded as before; the hold records only its summary.
+        assert [c["probe"] for c in outcome["process_checks"]] == ["lsof"] * (check - 1) + ["ps"]
+        assert outcome["process_checks"][-1] == expected and hold_summary_size(expected) <= 4096
+        # The outcome file and the result that carries it each hold that one summary.
+        assert persisted_summaries(outcome) == persisted_summaries(record) == [expected], record
+        assert "hold_summary" not in record, record
+        if check == 4:
+            # The terminal boundary caught the hold in its callback and kept only its message.
+            assert outcome["boundary"]["action_error"] == "Hold: Active process references target identity"
+            assert record["reason"] == "terminal action callback failed under lock", record
+        else:
+            assert record["reason"] == "Active process references target identity", record
+    final = json.loads((directory / "completion.json").read_bytes())
+    assert result == final and final["state"] == "ESCALATED" and persisted_summaries(final) == [expected], final
+    assert "hold_summary" not in final, final
+    # In memory, each hold still lists its holder's whole command line, unchanged.
+    assert [[p["command"] for p in value["processes"]] for value, _ in raised] == [
+        [observed["command"]] for observed in holder.observed]
+    assert all(value == saved for value, saved in raised)
+    # No file under the record holds a holder's command line or its argument.
+    assert files_naming(directory, *(o["command"] for o in holder.observed), "-preservation-holder.log") == []
+    assert lane.exists()
+
+
+@pytest.mark.parametrize("check", [1, 2], ids=["admission", "after-history-bundle"])
+def test_lsof_hold_during_preservation_persists_only_its_summary(native_lane, monkeypatch, check):
+    primary, lane, _, env = native_lane
+    marker = "raw-preservation-lsof-marker"
+    response = Path(env["RCX_TEST_LSOF_RESPONSE"])
+    stdout = f"p4242\nctail\nf3\nar\ntREG\nD0x1000004\ni42\nn{lane}/{marker}.log\n"
+    directory = register_from_exited_owner(lane, env, status="success")
+    raised = hold_at_preservation_check(
+        monkeypatch, check, lambda: response.write_text(json.dumps(dict(returncode=1, stdout=stdout, stderr=""))),
+        lambda: response.write_text(json.dumps(dict(returncode=1, stdout="", stderr=""))))
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    expected = dict(probe="lsof", returncode=1, omitted=0, observed=[dict(pid=4242, command_name="tail")])
+    for attempt in sorted(directory.glob("attempt-*")):
+        outcome = json.loads((attempt / "outcome.json").read_bytes())
+        record = json.loads((attempt / "result.json").read_bytes())
+        assert outcome["status"] == "HOLD" and record["outcome"] == outcome, outcome
+        assert record["reason"] == "Open target files/processes or uncertain lsof evidence", record
+        # An earlier clear check is recorded as before; the hold records only its summary.
+        assert [(c["stdout"], c["stderr"], c["returncode"]) for c in outcome["process_checks"][:-1]] == [
+            ("", "", 1)] * (check - 1)
+        assert outcome["process_checks"][-1] == expected
+        # The outcome file and the result that carries it each hold that one summary.
+        assert persisted_summaries(outcome) == persisted_summaries(record) == [expected], record
+    for record in held_records(directory):
+        assert persisted_summaries(record) == [expected] and "hold_summary" not in record, record
+    # In memory, each hold keeps its raw output.
+    assert len(raised) == lifecycle.MAX_ATTEMPTS and all(
+        value == saved and value["stdout"] == stdout for value, saved in raised)
+    assert files_naming(directory, marker, "D0x1000004") == []
+
+
+@pytest.mark.parametrize("case,check", [("many-lsof-pairs", 1), ("many-holders", 1), ("many-holders", 4)],
+                         ids=["many-lsof-pairs-admission", "many-holders-admission",
+                              "many-holders-terminal-move-callback"])
+def test_near_limit_hold_during_preservation_persists_one_summary_per_record(native_lane, monkeypatch, case, check):
+    primary, lane, _, env = native_lane
+    directory = register_from_exited_owner(lane, env, status="success")
+    if case == "many-lsof-pairs":
+        marker = "raw-near-limit-lsof-marker"
+        response = Path(env["RCX_TEST_LSOF_RESPONSE"])
+        stdout = "".join(f"p{10000 + n}\nctail\nf3\nar\nn{lane}/{marker}\n" for n in range(400))
+
+        def start():
+            response.write_text(json.dumps(dict(returncode=1, stdout=stdout, stderr="")))
+
+        def stop():
+            response.write_text(json.dumps(dict(returncode=1, stdout="", stderr="")))
+
+        key, raw, reason = "observed", [marker], "Open target files/processes or uncertain lsof evidence"
+        entries = [dict(pid=10000 + n, command_name="tail") for n in range(400)]
+    else:
+        started = "Sat Nov 28 02:00:01 2026"
+        rows = [(5000 + n, 4000 + n, started, f"/usr/bin/tail -n 0 -f {lane}/.agent_bus/holder-{n:03d}.log")
+                for n in range(60)]
+        # Every ps observation is emulated: no holder until start(), then all of them.
+        idle, holding = emulated_observation(lane, []), emulated_observation(lane, rows)
+        observation = dict(answer=idle)
+        answer_probe(monkeypatch, lambda: observation["answer"]())
+
+        def start():
+            observation["answer"] = holding
+
+        def stop():
+            observation["answer"] = idle
+
+        key, raw = "holders", ["/usr/bin/tail -n 0 -f", "holder-000.log"]
+        reason = "Active process references target identity"
+        entries = [dict(pid=5000 + n, ppid=4000 + n, started=started, matched=dict(path=str(lane)))
+                   for n in range(60)]
+    raised = hold_at_preservation_check(monkeypatch, check, start, stop)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    records = []
+    for attempt in sorted(directory.glob("attempt-*")):
+        outcome = json.loads((attempt / "outcome.json").read_bytes())
+        record = json.loads((attempt / "result.json").read_bytes())
+        # The standalone outcome file keeps the hold's summary as its last process check;
+        # the result carries that outcome unchanged and adds no other copy of it.
+        assert outcome["status"] == "HOLD" and record["outcome"] == outcome, outcome
+        assert "hold_summary" not in record, record
+        if check == 4:
+            # The terminal boundary caught the hold in its callback and kept only its message.
+            assert outcome["boundary"]["action_error"] == "Hold: " + reason, outcome
+            assert record["reason"] == "terminal action callback failed under lock", record
+        else:
+            assert record["reason"] == reason, record
+        records += [outcome, record]
+    final = json.loads((directory / "completion.json").read_bytes())
+    assert final == result and "hold_summary" not in final, final
+    records.append(final)
+    assert len(records) == 2 * lifecycle.MAX_ATTEMPTS + 1
+    summary = records[0]["process_checks"][-1]
+    listed = summary[key]
+    assert lifecycle.HOLD_SUMMARY_LIMIT == 4096
+    # Listing every entry would exceed 4096 bytes, so the cap is reached.
+    assert hold_summary_size({**summary, key: entries, "omitted": 0}) > 4096
+    # Listed entries are exact and keep observation order; the count covers every other one.
+    assert listed and listed == entries[:len(listed)]
+    assert summary["omitted"] == len(entries) - len(listed) > 0
+    # The summary is as near the cap as it can be: nothing left out would still have fitted.
+    for entry in entries[len(listed):]:
+        assert hold_summary_size({**summary, key: [*listed, entry], "omitted": summary["omitted"] - 1}) > 4096
+    for record in records:
+        # Each outcome file, result file and the completion record holds that one summary
+        # and nothing else of the hold's diagnostic. That summary measures within 4096
+        # bytes as the cap measures it, in JSON with "," and ":" separators; the file's
+        # own indented encoding of it takes more bytes.
+        summaries = persisted_summaries(record)
+        assert summaries == [summary], record
+        assert sum(map(hold_summary_size, summaries)) <= 4096
+    # In memory, each hold keeps its whole diagnostic, unchanged.
+    assert len(raised) == lifecycle.MAX_ATTEMPTS and all(value == saved for value, saved in raised)
+    if case == "many-lsof-pairs":
+        assert all(value["stdout"] == stdout for value, _ in raised)
+    else:
+        assert all([p["command"] for p in value["processes"]] == [row[3] for row in rows] for value, _ in raised)
+    assert files_naming(directory, *raw) == []
+    assert lane.exists()
+
+
+@pytest.mark.parametrize("diagnostic", [None, dict(kind="transaction_drift", phase="admission", scope=["tracked"])],
+                         ids=["no-diagnostic", "other-diagnostic"])
+def test_hold_during_preservation_without_a_process_diagnostic_persists_todays_record(native_lane, monkeypatch,
+                                                                                       diagnostic):
+    primary, lane, _, env = native_lane
+    directory = register_from_exited_owner(lane, env, status="success")
+    real_apply, real_idle, inside = fleet.apply_target, fleet.process_idle, []
+
+    def apply_target(*args, **kwargs):
+        inside.append(True)
+        try:
+            return real_apply(*args, **kwargs)
+        finally:
+            inside.pop()
+
+    def process_idle(ident, **kwargs):
+        # Completion's own check passes; preservation's first check holds.
+        if inside:
+            raise fleet.Hold("Active process references target identity", diagnostic=diagnostic)
+        return real_idle(ident, **kwargs)
+
+    monkeypatch.setattr(fleet, "apply_target", apply_target)
+    monkeypatch.setattr(fleet, "process_idle", process_idle)
+    result = lifecycle.complete_pending(directory, delay=0)
+    assert result["state"] == "ESCALATED" and result["attempts_exhausted"] == lifecycle.MAX_ATTEMPTS, result
+    for attempt in sorted(directory.glob("attempt-*")):
+        outcome = json.loads((attempt / "outcome.json").read_bytes())
+        record = json.loads((attempt / "result.json").read_bytes())
+        # The checks record that hold exactly as before, and the attempt adds no summary.
+        assert outcome["status"] == "HOLD" and outcome["process_checks"] == ([] if diagnostic is None else [diagnostic])
+        assert record["outcome"] == outcome and record["reason"] == "Active process references target identity"
+    assert all("hold_summary" not in record and persisted_summaries(record) == []
+               for record in held_records(directory))
+
+
+@pytest.mark.parametrize("probe", ["ps", "lsof", "other"])
+def test_preservation_checks_without_a_hold_record_persist_no_command_line(native_lane, monkeypatch, probe):
+    primary, lane, _, env = native_lane
+    marker = "raw-default-check-marker"
+    holder = f"tail -f {lane}/.agent_bus/{marker}.log"
+    if probe == "ps":
+        answer_probe(monkeypatch, emulated_observation(lane, [(4242, 4141, "Sat Nov 28 02:00:01 2026", holder)]))
+    elif probe == "lsof":
+        Path(env["RCX_TEST_LSOF_RESPONSE"]).write_text(json.dumps(dict(
+            returncode=1, stderr="", stdout=f"p4242\nctail\nf3\nar\nn{lane}/{marker}.log\n")))
+    else:
+        other = dict(kind="transaction_drift", phase="admission", scope=["tracked"])
+
+        def held(ident, **kwargs):
+            raise fleet.Hold("Active process references target identity", diagnostic=other)
+
+        monkeypatch.setattr(fleet, "process_idle", held)
+    checks = []
+    with fleet.safe_git_environment():
+        ident = lifecycle.lane_identity(lane)
+        with pytest.raises(fleet.Hold) as raised:
+            fleet.inspect_target(primary, ident, residual=True, process_checks=checks)
+    diagnostic = raised.value.diagnostic
+    if probe == "ps":
+        # Fleet callers that give no hold_record keep whole command lines in memory only.
+        assert str(raised.value) == "Active process references target identity"
+        assert [p["command"] for p in diagnostic["processes"]] == [holder]
+        assert checks == []
+    elif probe == "lsof":
+        # Every other hold's diagnostic is recorded exactly as before.
+        assert str(raised.value) == "Open target files/processes or uncertain lsof evidence"
+        assert checks == [diagnostic] and marker in diagnostic["stdout"]
+    else:
+        assert checks == [diagnostic] and diagnostic is other
+
+
+@pytest.mark.parametrize("hold", ["live-owner", "process-hold-without-diagnostic", "other-diagnostic"])
+def test_hold_without_a_process_diagnostic_persists_exactly_todays_result(native_lane, monkeypatch, hold):
+    primary, lane, _, env = native_lane
+    if hold == "live-owner":
+        directory = lifecycle.register_lane(lane, fixture_identity(lane, "wave"))
+        lifecycle.request_completion(directory, status="stopped")
+        reason = "Registered native owner remains live or uncertain"
+    else:
+        directory = register_from_exited_owner(lane, env)
+        reason = "Active process references target identity"
+        diagnostic = (dict(kind="transaction_drift", phase="admission", scope=["tracked"])
+                      if hold == "other-diagnostic" else None)
+
+        def held(ident, **kwargs):
+            raise fleet.Hold(reason, diagnostic=diagnostic)
+
+        monkeypatch.setattr(fleet, "process_idle", held)
+    result = lifecycle.complete_pending(directory, delay=0)
+    inspection = shlex.join([sys.executable, str(Path(lifecycle.__file__).resolve()), "--record", str(directory)])
+
+    def attempt_result(number):
+        return dict(state="PENDING", owner=lifecycle.OWNER, reason=reason,
+                    evidence=str(directory / f"attempt-{number}"), next_action=inspection,
+                    required_resolution=("Resolve only this exact owner/identity/preservation hold; "
+                                         "request fresh bounded authority if the budget is consumed."))
+
+    for number in range(1, lifecycle.MAX_ATTEMPTS + 1):
+        assert (directory / f"attempt-{number}/result.json").read_bytes() == fleet.encoded(attempt_result(number))
+    completion = dict(attempt_result(lifecycle.MAX_ATTEMPTS), state="ESCALATED",
+                      attempts_exhausted=lifecycle.MAX_ATTEMPTS)
+    assert (directory / "completion.json").read_bytes() == fleet.encoded(completion)
+    assert result == completion
