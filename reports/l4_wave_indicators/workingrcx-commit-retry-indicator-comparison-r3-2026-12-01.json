@@ -1,0 +1,25 @@
+{
+  "wave_id": "workingrcx-commit-retry-indicator-comparison-r3-2026-12-01",
+  "repeat_run_speedup_ratio": 1.027645,
+  "parity_diff_count": 3,
+  "net_host_semantic_delta": 0,
+  "step_growth_slope": 0.25296,
+  "repeat_run_raw_seconds": [
+    0.259953,
+    0.25296
+  ],
+  "step_growth_points": [
+    {
+      "step": 1,
+      "elapsed_seconds": 0.259953
+    },
+    {
+      "step": 2,
+      "elapsed_seconds": 0.512913
+    }
+  ],
+  "parity_diff_source": "tools/checks/check_js_debt.sh",
+  "collection_timestamp_utc": "2026-12-01T11:46:07Z",
+  "collector_version": "2.3.0",
+  "comparison_commit": "174f63fd9c365b68b2a52d539d583b03d7579659"
+}

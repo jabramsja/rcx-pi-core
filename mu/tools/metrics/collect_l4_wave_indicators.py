@@ -14,6 +14,19 @@ abort with exit code 1 instead of silently coercing to zero/default values.
 Usage:
     python tools/metrics/collect_l4_wave_indicators.py --wave-id <id> --output <path>
     python tools/metrics/collect_l4_wave_indicators.py --wave-id <id> --output <path> --range origin/dev...HEAD
+    python tools/metrics/collect_l4_wave_indicators.py --wave-id <id> --output <path> --comparison-commit <sha>
+
+Without --range or --comparison-commit the collector records HEAD as
+comparison_commit and selects the staged files. With --comparison-commit it
+records that commit and selects every path changed since it, committed or
+staged, including a submodule whose recorded commit changed while Git's
+configuration tells diffs to ignore that submodule. With --range it records
+no comparison_commit and selects the paths the range changes. The two options
+are one selector: when both are given, the last one wins. The selection is
+read only to refuse an empty scope, in which case
+no artifact is written. Every metric comes from a fixed probe of the
+repository (the host-semantics ratchet, the JS debt check and a timed test
+run); none of them reads the selected paths.
 
 Exit codes:
     0 -> artifact written successfully
@@ -56,13 +69,71 @@ PROBE_CMD = [
 ]
 
 
-def get_changed_files(git_range: str | None) -> list[str]:
-    """Get changed files from git range or staged.
+def get_changed_files(
+    git_range: str | None,
+    comparison_commit: str | None = None,
+) -> list[str]:
+    """Return the collector's file selection: the paths in a collection's scope.
 
-    Fail-closed: raises CollectorError if git command fails.
+    - With ``git_range``: ``git diff --name-only <range>``.
+    - With ``comparison_commit`` C:
+      ``git diff --cached --no-renames --ignore-submodules=none --name-only
+      -z C --``, the index compared with C. That is every path changed since
+      C, committed or staged. A rename since C selects both its source and
+      its target: ``--no-renames`` stops Git's rename detection from folding
+      the source's deletion into the target's entry. A submodule whose
+      recorded commit changed since C is selected even when Git's
+      configuration tells diffs to ignore that submodule
+      (``diff.ignoreSubmodules``, or the submodule's ``ignore`` setting in the
+      repository configuration or in ``.gitmodules``):
+      ``--ignore-submodules=none`` overrides each of those settings.
+      Comparing the index with C never reads a submodule's work tree, so a
+      submodule whose recorded commit is unchanged is not selected, whatever
+      its work tree holds. The ``--`` ends the revisions, so a file or
+      directory named after C cannot make C ambiguous. With ``-z``
+      Git prints each path as it stores it and ends it with a NUL byte, so
+      each selected path is the path's literal name: Git does not quote it
+      and nothing trims it. The output is read as bytes, and each name is
+      decoded as UTF-8, with surrogate escapes for bytes that are not UTF-8.
+      A path whose only change is an unstaged edit, and an untracked file,
+      are not selected.
+    - With neither: ``git diff --cached --name-only``, the staged files.
+
+    ``main()`` reads the selection only to refuse an empty scope. The metric
+    probes never read it: each runs the same fixed probe whatever is selected.
+
+    Fail-closed: raises CollectorError if both inputs are given, if the
+    comparison commit is not a full Git object id, or if the git command fails.
     """
+    if git_range and comparison_commit:
+        raise CollectorError(
+            "A git range and a comparison commit cannot both select files"
+        )
     if git_range:
         cmd = ["git", "diff", "--name-only", git_range]
+    elif comparison_commit:
+        if _CANONICAL_GIT_OBJECT_ID_RE.fullmatch(comparison_commit) is None:
+            raise CollectorError(
+                f"Comparison commit {comparison_commit!r} is not a full "
+                "lowercase Git object id"
+            )
+        result = subprocess.run(
+            [
+                "git", "diff", "--cached", "--no-renames", "--ignore-submodules=none",
+                "--name-only", "-z", comparison_commit, "--",
+            ],
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            snippet = (result.stderr or result.stdout or b"").decode("utf-8", "replace")[:200]
+            raise CollectorError(
+                f"git diff failed (exit {result.returncode}): {snippet}"
+            )
+        return [
+            name.decode("utf-8", "surrogateescape")
+            for name in result.stdout.split(b"\0")
+            if name
+        ]
     else:
         cmd = ["git", "diff", "--cached", "--name-only"]
     result = subprocess.run(cmd, capture_output=True, text=True)
@@ -109,6 +180,52 @@ def resolve_staged_comparison_commit() -> str:
         raise CollectorError(
             "Unable to resolve staged comparison commit from HEAD: "
             f"malformed object identity {comparison_commit!r}"
+        )
+    return comparison_commit
+
+
+def resolve_comparison_commit(comparison_commit: str) -> str:
+    """Validate a supplied comparison commit before it is recorded.
+
+    The commit must be a full lowercase Git object id (SHA-1 or SHA-256) that
+    names a commit object, and it must be HEAD or an ancestor of HEAD.
+    Fail-closed: raises CollectorError naming the commit otherwise.
+    """
+    if _CANONICAL_GIT_OBJECT_ID_RE.fullmatch(comparison_commit) is None:
+        raise CollectorError(
+            f"Comparison commit {comparison_commit!r} is not a full lowercase "
+            "Git object id"
+        )
+    try:
+        resolved = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{comparison_commit}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if resolved.returncode != 0 or resolved.stdout.strip() != comparison_commit:
+            raise CollectorError(
+                f"Comparison commit {comparison_commit} does not resolve to a commit"
+            )
+        ancestry = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", comparison_commit, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CollectorError(
+            f"Unable to validate comparison commit {comparison_commit}: {exc}"
+        ) from exc
+    if ancestry.returncode == 1:
+        raise CollectorError(
+            f"Comparison commit {comparison_commit} is not an ancestor of HEAD"
+        )
+    if ancestry.returncode != 0:
+        snippet = (ancestry.stderr or ancestry.stdout or "")[:200]
+        raise CollectorError(
+            f"Unable to check comparison commit {comparison_commit} against HEAD "
+            f"(git exit {ancestry.returncode}): {snippet}"
         )
     return comparison_commit
 
@@ -243,28 +360,78 @@ def compute_slope(points: list[dict]) -> float:
     return round((last["elapsed_seconds"] - first["elapsed_seconds"]) / dx, 6)
 
 
+class _SelectorAction(argparse.Action):
+    """Store a file selector as (kind, value) in the shared ``selector`` slot.
+
+    ``--range`` and ``--comparison-commit`` both choose the collector's file
+    selection. They share one destination, so when both are given the last one
+    wins, as with a repeated option. The commit executor's Step 5f relies on
+    this: it appends the launch comparison commit to the declared collector
+    command and passes every declared token through, so this parser still
+    rejects any token it does not accept.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, (self.const, values))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Collect L4 wave indicator metrics (v2)")
     parser.add_argument("--wave-id", required=True, help="Wave identifier")
     parser.add_argument("--output", required=True, help="Output JSON path")
-    parser.add_argument("--range", type=str, help="Git range for diff analysis")
+    parser.add_argument(
+        "--range",
+        dest="selector",
+        action=_SelectorAction,
+        const="range",
+        metavar="RANGE",
+        help="Git range for diff analysis",
+    )
+    parser.add_argument(
+        "--comparison-commit",
+        dest="selector",
+        action=_SelectorAction,
+        const="comparison_commit",
+        metavar="COMPARISON_COMMIT",
+        help=(
+            "Full commit id to collect against: recorded as comparison_commit; "
+            "selects every path changed since it, committed or staged. "
+            "With --range as well, the last of the two wins"
+        ),
+    )
     args = parser.parse_args()
+    selector_kind, selector_value = args.selector or (None, None)
+    git_range = selector_value if selector_kind == "range" else None
+    requested_commit = selector_value if selector_kind == "comparison_commit" else None
 
     comparison_commit = None
-    if args.range is None:
+    selection_commit = None
+    if git_range is None:
         try:
-            comparison_commit = resolve_staged_comparison_commit()
+            if requested_commit is None:
+                comparison_commit = resolve_staged_comparison_commit()
+            else:
+                comparison_commit = resolve_comparison_commit(requested_commit)
+                selection_commit = comparison_commit
         except CollectorError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
     try:
-        scoped_files = get_changed_files(args.range)
+        if selection_commit is None:
+            scoped_files = get_changed_files(git_range)
+        else:
+            scoped_files = get_changed_files(None, comparison_commit=selection_commit)
     except CollectorError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     if not scoped_files:
-        scope_hint = f"--range {args.range}" if args.range else "staged files"
+        if git_range:
+            scope_hint = f"--range {git_range}"
+        elif selection_commit:
+            scope_hint = f"changes since comparison commit {selection_commit}"
+        else:
+            scope_hint = "staged files"
         print(
             f"ERROR: No changed files in {scope_hint}. "
             f"Provide a valid --range or stage files before collecting indicators.",
