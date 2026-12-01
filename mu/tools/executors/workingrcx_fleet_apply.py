@@ -636,22 +636,190 @@ def verify_untracked_preserved(tracked: set[str], before: dict, after: dict) -> 
             raise Hold("Untracked/ignored evidence changed during preparation")
 
 
+_PROCESS_STARTED = re.compile(r"(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug"
+                              r"|Sep|Oct|Nov|Dec) [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}")
+
+
+def _process_row(raw: str) -> dict | None:
+    """Exactly `pid ppid <C-locale lstart> command`, else None.
+
+    The start time spans five fields. Validating them all means a row of any
+    other shape can never shift fields into, or out of, the command it reports.
+    """
+    fields = raw.strip().split(None, 7)
+    if len(fields) != 8 or not all(re.fullmatch("[0-9]+", value) for value in fields[:2]):
+        return None
+    started = " ".join(fields[2:7])
+    if not _PROCESS_STARTED.fullmatch(started):
+        return None
+    return dict(pid=int(fields[0]), ppid=int(fields[1]), started=started, command=fields[7])
+
+
+# One observation gives every process's parent, start time and command. ps lists
+# every process it observes, itself included, so the argv of each process_idle
+# probe running then, this call's or another's, is evidence the decision reads.
+# Before the added columns, every probe ran as _DECISION_PROBE_TEXT. Each probe
+# now runs ps under a name giving the pid of the process that started it: its
+# whole argv is _process_probe(that pid). ps shows each argv as it was passed,
+# and a process's parent is the one that started it, so a row showing exactly
+# the probe argv that names its own parent is a process_idle probe, and it is
+# read as _DECISION_PROBE_TEXT, as that probe was before. Every other row is
+# read as ps rendered it, as every process always was, one running a probe argv
+# that names any process but its parent included. So neither the added columns
+# nor the name can hold, every process holds exactly as before, and no
+# observation waits for another. Only process_idle starts ps under that name: a
+# ps another program starts under the name of its own process would read as
+# that process's probe, as no observation can tell it from one.
+_PROCESS_PROBE_OPTIONS = ("-A", "-ww", "-o", "pid=,ppid=,lstart=,command=")
+_DECISION_PROBE_TEXT = "ps -A -ww -o pid=,command="
+
+
+def _process_probe(starter: int) -> list[str]:
+    """The argv of the probe a process_idle call in process `starter` starts: ps, named for that process."""
+    return [f"rcx-process-idle-probe-{starter}", *_PROCESS_PROBE_OPTIONS]
+
+
+def _process_probe_environment() -> dict:
+    """The caller's environment, with only the start-time format fixed.
+
+    LC_CTYPE decides how ps renders non-ASCII argv bytes, so it stays the
+    inherited one. LC_ALL would override LC_TIME, so it is split out.
+    """
+    env = dict(os.environ)
+    everything = env.pop("LC_ALL", "")
+    if everything:
+        env.update(dict.fromkeys(("LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC"),
+                                 everything))
+    env["LC_TIME"] = "C"
+    return env
+
+
+def _decision_command(row: dict) -> str:
+    """The command line the hold decision reads for one observed row.
+
+    A row showing exactly the probe argv that names its own parent is a
+    process_idle probe, this call's or another call's, in this process or
+    another, and reads as _DECISION_PROBE_TEXT, the command every probe ran
+    before the added columns. Every other row reads as ps rendered it.
+    """
+    if row["command"] == " ".join(_process_probe(row["ppid"])):
+        return _DECISION_PROBE_TEXT
+    return row["command"]
+
+
+def _row_parts(line: bytes) -> list[str]:
+    """The row one line of the observation shows, in the parts the decision reads.
+
+    The line is read exactly as before: decoded, then split as str.splitlines
+    splits it. Its first part is the process the line shows.
+    """
+    return os.fsdecode(line + b"\n").splitlines()
+
+
+def _later_row(raw: str) -> tuple[int, str] | None:
+    """A part of a row after its first, read exactly as the decision has always read a row.
+
+    macOS ps escapes the control characters in the argv it shows, but shows
+    U+2028 and U+2029 as they are, and str.splitlines splits a row at either.
+    The decision has always split a row there and read each later part as a
+    row of its own: its first word as a pid and the rest as a command, held
+    on as any row is, and malformed when it is not that shape. That part is
+    still text of the same process's command; ps observed no other process.
+    Returns (pid, command), or None for a part the decision cannot read. As
+    in the decision, int raises ValueError for digits it cannot convert.
+    """
+    parts = raw.strip().split(None, 1)
+    return (int(parts[0]), parts[1]) if len(parts) == 2 and parts[0].isdigit() else None
+
+
+def _command_line_holders(command: list[str], observed_at: str, lines: list[bytes],
+                          values: tuple[tuple[str, str], ...]) -> dict:
+    """Describe the command-line hold from the one observation that decided it.
+
+    Each line is re-read as the decision read it, and each listed process is
+    a row ps observed: the process a line shows. Every process other than the
+    caller whose row names an identity value, in its first part or in a later
+    part the decision read with a pid other than the caller's, is listed once,
+    with its pid, parent, start time and whole command from that observation,
+    and the values it names; each process_idle probe's row also records the
+    text it was read as. A later part is never listed as a process, whatever
+    pid it starts with. Rows after the deciding match were never reached by the
+    decision, so each part of a line whose row does not parse, or whose pid
+    does not convert, is kept verbatim and never changes the hold.
+    """
+    own = os.getpid()
+    processes, unparsed = [], []
+    for line in lines:
+        parts = _row_parts(line)
+        try:
+            row = _process_row(parts[0])
+        except ValueError:
+            row = None
+        if row is None:
+            unparsed.extend(parts)
+            continue
+        read = _decision_command(row)
+        texts = [read]
+        for raw in parts[1:]:
+            try:
+                later = _later_row(raw)
+            except ValueError:
+                later = None
+            if later is None:
+                unparsed.append(raw)
+            elif later[0] != own:
+                texts.append(later[1])
+        matched = {name: value for name, value in values if any(value in text for text in texts)}
+        if matched and row["pid"] != own:
+            # Its whole command: all that follows the pid, parent and five start-time fields.
+            holder = dict(row, command=os.fsdecode(line).strip().split(None, 7)[7])
+            if read != row["command"]:
+                holder["read_as"] = read
+            processes.append(dict(holder, matched=matched))
+    return dict(probe="ps", command=command, observed_at=observed_at, excluded_pid=own,
+                processes=processes, unparsed_rows=unparsed)
+
+
 def process_idle(ident: dict, *, directory: Path | None = None) -> dict:
     target = Path(ident["path"])
     branch_token = str(ident.get("branch") or "").removeprefix("refs/heads/")
     if branch_token in {"dev", "main", "master"}:
         branch_token = ""  # A common branch word does not identify a process owner.
-    proc = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="],
-                          capture_output=True, timeout=30)
-    if proc.returncode or proc.stderr or not proc.stdout.strip():
+    values = tuple((name, value) for name, value in (
+        ("path", str(target)), ("git_dir", ident.get("git_dir")), ("branch", branch_token)) if value)
+    ps_command = _process_probe(os.getpid())
+    observed_at = datetime.now(timezone.utc).isoformat()
+    # As subprocess.run would run it: ps, found on PATH as before, under the
+    # name its argv gives.
+    with subprocess.Popen(ps_command, executable="ps", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=_process_probe_environment()) as probe:
+        try:
+            stdout, stderr = probe.communicate(timeout=30)
+        except BaseException:
+            probe.kill()  # Leaving the block reaps it, as subprocess.run does.
+            raise
+    if probe.returncode or stderr or not stdout.strip():
         raise Hold("Process evidence unavailable")
-    for raw in os.fsdecode(proc.stdout).splitlines():
-        parts = raw.strip().split(None, 1)
-        if len(parts) != 2 or not parts[0].isdigit():
+    lines = stdout.split(b"\n")
+    if lines and not lines[-1]:
+        lines.pop()  # The newline that ends the last line.
+    own = os.getpid()
+    for line in lines:
+        # Under LC_TIME=C every row ps prints has this shape; any other row is
+        # malformed evidence, as an unparsable row always was.
+        parts = _row_parts(line)
+        row = _process_row(parts[0])
+        if row is None:
             raise Hold("Process evidence malformed")
-        if int(parts[0]) != os.getpid() and any(value in parts[1] for value in
-                tuple(v for v in (str(target), ident.get("git_dir"), branch_token) if v)):
-            raise Hold("Active process references target identity")
+        # The line's own row, then each later part of it in order, each read
+        # and decided exactly as every row was before the added columns.
+        for index, raw in enumerate(parts):
+            read = (row["pid"], _decision_command(row)) if index == 0 else _later_row(raw)
+            if read is None:
+                raise Hold("Process evidence malformed")
+            if read[0] != own and any(value in read[1] for _name, value in values):
+                raise Hold("Active process references target identity",
+                           diagnostic=_command_line_holders(ps_command, observed_at, lines, values))
     # +D is limited to this exact target, and includes open descendants/cwds.
     command = ["lsof", "-nP", "+D", str(directory or target), "-FpcfatDin"]
     diagnostic = dict(probe="lsof", command=command,
@@ -1077,9 +1245,19 @@ def unprotected(repo: Path, ident: dict) -> None:
                 raise Hold("TASKS retains an exact target identity; protection is not disproved")
 
 
+def _hold_record(diagnostic: dict) -> dict | None:
+    """What process_checks records of a hold's diagnostic unless its caller decides.
+
+    Every diagnostic is recorded as before, except the command-line hold's:
+    it holds whole command lines, so it stays evidence in memory only, and
+    that hold records nothing, as it did before it had a diagnostic.
+    """
+    return None if type(diagnostic) is dict and diagnostic.get("probe") == "ps" else diagnostic
+
+
 def inspect_target(repo: Path, ident: dict, *, head: str | None = None,
                    reconcile_r1: bool = False, process_checks: list | None = None,
-                   residual: bool = False) -> tuple[set[str], dict]:
+                   residual: bool = False, hold_record=None) -> tuple[set[str], dict]:
     inspect_identity(ident, head=head)
     target = Path(ident["path"])
     tracked = clean_state(target, allow_wip=residual)
@@ -1094,7 +1272,11 @@ def inspect_target(repo: Path, ident: dict, *, head: str | None = None,
         diagnostic = process_idle(ident)
     except Hold as exc:
         if process_checks is not None and exc.diagnostic is not None:
-            process_checks.append(exc.diagnostic)
+            # The caller's hold_record decides what a hold's diagnostic leaves
+            # in these persisted checks, and None leaves nothing.
+            record = (hold_record or _hold_record)(exc.diagnostic)
+            if record is not None:
+                process_checks.append(record)
         raise
     if ownership is not None:
         diagnostic = dict(diagnostic or {}, native_ownership=ownership)
@@ -1278,7 +1460,8 @@ def prepared_transaction_state(target: Path, admitted: dict, prepared: str, sync
 
 
 def apply_target(repo: Path, entry: dict, directory: Path, boundary,
-                 *, r1_preservation: dict | None = None, residual: bool = False) -> dict:
+                 *, r1_preservation: dict | None = None, residual: bool = False,
+                 hold_record=None) -> dict:
     ident = entry["source_identity"]
     target, destination = Path(ident["path"]), Path(entry["destination"])
     outcome = dict(source_identity=ident, destination=str(destination), status="HOLD",
@@ -1330,7 +1513,8 @@ def apply_target(repo: Path, entry: dict, directory: Path, boundary,
         with preparation_lock(Path(ident["common_dir"])):
             check_preservation()
             tracked, before = inspect_target(repo, ident, head=starting_head,
-                                             reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual)
+                                             reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual,
+                                             hold_record=hold_record)
             for record in entry.get("native_owner_records", []):
                 if before.get(record["path"], {}).get("sha256") != record["sha256"]:
                     raise Hold("Native owner status differs from frozen retirement evidence")
@@ -1408,7 +1592,8 @@ def apply_target(repo: Path, entry: dict, directory: Path, boundary,
             prepared = line(git(target, "rev-parse", "origin/dev"))
             git(target, "merge-base", "--is-ancestor", starting_head, prepared)
             _, check = inspect_target(repo, ident, head=starting_head,
-                                      reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual)
+                                      reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual,
+                                      hold_record=hold_record)
             if check != before:
                 raise Hold("Source changed while preservation was being verified")
             if residual:
@@ -1478,7 +1663,8 @@ def apply_target(repo: Path, entry: dict, directory: Path, boundary,
             check_transaction(prepared_state, "after-checkout-sync")
         with preparation_lock(Path(ident["common_dir"])):
             _, after = inspect_target(repo, ident, head=prepared,
-                                      reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual)
+                                      reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual,
+                                      hold_record=hold_record)
             held_collisions = set(outcome.get("checkout_sync", {}).get("untracked_collision_paths", []))
             # Residual preparation has already derived exact producer-authorized
             # changes (including the bound native behind-dev signal removal).
@@ -1505,7 +1691,8 @@ def apply_target(repo: Path, entry: dict, directory: Path, boundary,
             # behind-zero proof, continuously under its common-directory lock.
             check_preservation()
             _, fresh = inspect_target(repo, ident, head=prepared,
-                                      reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual)
+                                      reconcile_r1=reconcile_r1, process_checks=process_checks, residual=residual,
+                                      hold_record=hold_record)
             if fresh != after or os.path.lexists(destination):
                 raise Hold("Prepared content or destination drifted before move")
             if residual:
