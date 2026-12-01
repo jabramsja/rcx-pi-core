@@ -1393,6 +1393,8 @@ def _setup_repo(tmp_path):
         'p = argparse.ArgumentParser()\n'
         'p.add_argument("--wave-id")\n'
         'p.add_argument("--output")\n'
+        '# Step 5 and candidate preparation pass the launch comparison commit.\n'
+        'p.add_argument("--comparison-commit")\n'
         'a = p.parse_args()\n'
         'out = pathlib.Path(a.output)\n'
         'out.parent.mkdir(parents=True, exist_ok=True)\n'

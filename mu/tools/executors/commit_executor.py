@@ -9,7 +9,8 @@ Steps:
  2  ensure_feature_branch     Create or verify target branch
  3  ensure_tracker_note       Append tracker note to TASKS.md if missing
  4  stage_files               git add files_to_stage + force_add_files
- 5  collect_and_stage_indicator  Run indicator collector, force-add artifact
+ 5  collect_and_stage_indicator  Run indicator collector against the wave's
+                              configured comparison commit, force-add artifact
  6  build_and_run_supervisor  Build 11-field package, run supervisor
  7  validate_receipt          Read receipt JSON, check decision
  8  run_pre_commit_script     Explicit pre-commit-doc-check + targeted pytest gate
@@ -38,6 +39,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -21235,6 +21237,15 @@ def _prepare_commit_candidate_authority(
             *_committed_auto_deferred_candidate_paths(repo_root, handoff, launch_spec),
             *generated_paths,
         ]),
+        # Preparation re-collects the Step 5 indicator. The comparison commit
+        # launch authority bound, the full commit id the verification above
+        # resolved the spec's spelling to, is appended to the declared command
+        # as its last selector.
+        "indicator_collection_command": _commit_indicator_collection_command(
+            launch_spec.indicator_collection_command,
+            indicator_artifact_ref=launch_spec.indicator_artifact_ref,
+            comparison_commit=identity["comparison_commit"],
+        ),
     })
     receipt = authority.prepare_candidate_authority(repo_root, spec, bus_dir=_active_bus_dir())
     receipt_path = Path(receipt["receipt_path"])
@@ -21259,6 +21270,216 @@ def _verify_commit_candidate_authority(repo_root: Path, binding: dict[str, Any])
     )
     if hashlib.sha256(receipt_path.read_bytes()).hexdigest() != binding["receipt_sha256"]:
         raise ValueError("candidate authority receipt changed after supervisor review")
+
+
+_INDICATOR_COMPARISON_COMMIT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+
+
+class IndicatorComparisonCommitError(ValueError):
+    """The wave's configured indicator comparison commit cannot be used.
+
+    ``comparison_commit`` is the configured value as read ("" when the launch
+    authority spec cannot be read). Step 5 raises this before the collector
+    runs, so no indicator is written.
+    """
+
+    def __init__(self, comparison_commit: str, reason: str) -> None:
+        self.comparison_commit = comparison_commit
+        self.reason = reason
+        super().__init__(
+            f"configured indicator comparison commit {comparison_commit!r} {reason}"
+        )
+
+
+def _configured_indicator_comparison_commit(repo_root: Path, wave_id: str) -> str | None:
+    """Return the full commit id of the wave's configured comparison commit, or None.
+
+    The configured commit is ``comparison_commit`` in the wave's launch
+    authority spec in the selected bus, the file Step 5f binds to the launch
+    identity. Without that spec the wave has no configured comparison commit.
+    The spec may spell the commit in any form launch authority accepts, such
+    as an abbreviated commit id. Launch authority resolves that spelling to a
+    full commit id and binds it as ``comparison_commit`` in the routing
+    record's ``candidate_authority.spec_identity``, the identity Step 5f
+    verifies the spec against. This resolves the spelling as launch authority
+    does and returns the full id when it is that launch-bound commit and is
+    HEAD or an ancestor of HEAD. Otherwise it raises
+    IndicatorComparisonCommitError: for a spec without a launch-bound commit,
+    a spelling that does not resolve, one that now names another commit (such
+    as a branch that moved since launch), and a commit that is not an ancestor
+    of HEAD.
+    """
+    try:
+        meta_dir = agent_bus_path(repo_root.resolve(), _active_bus_dir(), "meta")
+    except ExecutorCommonError as exc:
+        raise IndicatorComparisonCommitError(
+            "", f"cannot be located (launch authority spec path: {exc})",
+        ) from exc
+    spec_path = meta_dir / "candidate_authority" / f"{wave_id}.spec.json"
+    if not spec_path.exists():
+        return None
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise IndicatorComparisonCommitError(
+            "", f"cannot be read from launch authority spec {spec_path}: {exc}",
+        ) from exc
+    # Launch authority reads the configured value as text.
+    configured = str(spec.get("comparison_commit", "")).strip() if isinstance(spec, dict) else ""
+    route_path = meta_dir / "post_merge_routing.json"
+    try:
+        route = json.loads(route_path.read_text(encoding="utf-8")) if route_path.exists() else None
+    except (OSError, ValueError) as exc:
+        raise IndicatorComparisonCommitError(
+            configured,
+            f"has no launch-bound comparison commit: {route_path} cannot be read: {exc}",
+        ) from exc
+    metadata = route.get("candidate_authority") if isinstance(route, dict) else None
+    identity = metadata.get("spec_identity") if isinstance(metadata, dict) else None
+    bound = identity.get("comparison_commit") if isinstance(identity, dict) else None
+    if not isinstance(bound, str) or not bound:
+        raise IndicatorComparisonCommitError(
+            configured, f"has no launch-bound comparison commit in {route_path}",
+        )
+    # Launch authority accepts no empty or option-like spelling.
+    if not configured or configured.startswith("-"):
+        raise IndicatorComparisonCommitError(configured, "does not resolve to a commit")
+    try:
+        resolved = _run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{configured}^{{commit}}"],
+            cwd=repo_root, check=False, timeout=30,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # ValueError: an argument the OS cannot pass, such as one with a NUL.
+        raise IndicatorComparisonCommitError(configured, f"cannot be validated: {exc}") from exc
+    full = resolved.stdout.strip() if resolved.returncode == 0 else ""
+    if _INDICATOR_COMPARISON_COMMIT_RE.fullmatch(full) is None:
+        raise IndicatorComparisonCommitError(configured, "does not resolve to a commit")
+    if full != bound:
+        raise IndicatorComparisonCommitError(
+            configured, f"resolves to {full}, not the launch-bound comparison commit {bound}",
+        )
+    named = "" if full == configured else f"(commit {full}) "
+    try:
+        ancestry = _run(
+            ["git", "merge-base", "--is-ancestor", full, "HEAD"],
+            cwd=repo_root, check=False, timeout=30,
+        )
+        head = (
+            _run(["git", "rev-parse", "HEAD"], cwd=repo_root, check=False, timeout=30)
+            if ancestry.returncode == 1 else None
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IndicatorComparisonCommitError(configured, f"cannot be validated: {exc}") from exc
+    if head is not None:
+        raise IndicatorComparisonCommitError(
+            configured, f"{named}is not an ancestor of HEAD {head.stdout.strip()}",
+        )
+    if ancestry.returncode != 0:
+        detail = (ancestry.stderr or ancestry.stdout or "").strip()[:300]
+        raise IndicatorComparisonCommitError(
+            configured,
+            f"{named}cannot be checked against HEAD (git exit {ancestry.returncode}): {detail}",
+        )
+    return full
+
+
+def _commit_indicator_collection_command(
+    command: str,
+    *,
+    indicator_artifact_ref: str,
+    comparison_commit: str,
+) -> str:
+    """Bind the declared collector command to the launch comparison commit.
+
+    Step 5f candidate preparation runs the declared collector again and
+    re-stages its artifact after Step 5. Without the comparison input that run
+    records HEAD, which on a retry is the wave's own commit, and replaces Step
+    5's whole-wave indicator. ``comparison_commit`` is the full commit id that
+    launch authority bound, the one Step 5 also uses, whatever spelling the
+    spec stores. The bound command is the declared command with
+    ``--comparison-commit`` and that commit appended. The
+    collector treats ``--range`` and ``--comparison-commit`` as one selector,
+    and the last one given wins, so the appended commit replaces any selector
+    the declaration carries, in any spelling the collector's parser accepts.
+    Every declared token still reaches that parser, so a declaration it
+    rejects, such as one with an option it does not define, stops preparation
+    as it does on dev. A spec that declares no indicator artifact keeps its
+    command, which preparation does not run.
+    """
+    declared = str(command or "").strip()
+    if not declared or not str(indicator_artifact_ref or "").strip():
+        return declared
+    commit = str(comparison_commit or "").strip()
+    if _INDICATOR_COMPARISON_COMMIT_RE.fullmatch(commit) is None:
+        raise IndicatorComparisonCommitError(commit, "is not a full lowercase commit object id")
+    # Candidate authority runs the shlex split of the bound command: the
+    # declared argv, unchanged, followed by the appended selector.
+    return shlex.join([*shlex.split(declared), "--comparison-commit", commit])
+
+
+def collect_and_stage_indicator(
+    repo_root: Path,
+    *,
+    wave_id: str,
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Step 5: collect the wave's L4 indicator and force-stage it.
+
+    With a configured comparison commit (see
+    ``_configured_indicator_comparison_commit``) the collector gets
+    ``--comparison-commit`` with the full commit id launch authority bound for
+    it, in whatever spelling the spec stores it: it records that commit and
+    selects every path changed since it, committed or staged, on the first
+    pass and on every retry. Without one, the collector runs with no comparison
+    input, as before.
+    An unusable configured commit stops Step 5 with the typed
+    IndicatorComparisonCommitError before the collector runs. ``bus_dir``
+    selects the bus as in ``run_commit_pipeline``; the pipeline passes none and
+    uses its active bus.
+    """
+    if bus_dir is not None:
+        try:
+            resolve_agent_bus_dir(repo_root, bus_dir)
+        except ExecutorCommonError as exc:
+            return {"status": "error", "step": "bus_dir", "errors": [str(exc)]}
+        token = _ACTIVE_BUS_DIR.set(agent_bus_relpath(bus_dir))
+        try:
+            return collect_and_stage_indicator(repo_root, wave_id=wave_id)
+        finally:
+            _ACTIVE_BUS_DIR.reset(token)
+
+    step = "collect_and_stage_indicator"
+    indicator_script = repo_root / "mu" / "tools" / "metrics" / "collect_l4_wave_indicators.py"
+    indicator_path = f"reports/l4_wave_indicators/{wave_id}.json"
+    if not indicator_script.exists():
+        return {"status": "error", "step": step,
+                "errors": [f"Indicator collector script not found: {indicator_script}"]}
+    try:
+        comparison_commit = _configured_indicator_comparison_commit(repo_root, wave_id)
+    except IndicatorComparisonCommitError as exc:
+        return {"status": "error", "step": step,
+                "error_type": type(exc).__name__,
+                "comparison_commit": exc.comparison_commit,
+                "errors": [f"Indicator comparison commit rejected: {exc}"]}
+    collector_command = ["python3", str(indicator_script), "--wave-id", wave_id,
+                         "--output", indicator_path]
+    if comparison_commit is not None:
+        collector_command += ["--comparison-commit", comparison_commit]
+    try:
+        _run(collector_command, cwd=repo_root, timeout=30)
+        if not (repo_root / indicator_path).exists():
+            return {"status": "error", "step": step,
+                    "errors": [f"Indicator artifact not created: {indicator_path}"]}
+        _run(["git", "add", "-f", "--", indicator_path], cwd=repo_root)
+    except subprocess.CalledProcessError as exc:
+        return {"status": "error", "step": step,
+                "errors": [f"Indicator collection failed: {exc.stderr.strip()[:300]}"]}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "step": step,
+                "errors": ["Indicator collection timed out"]}
+    return {"status": "success", "step": step, "indicator_path": indicator_path,
+            "comparison_commit": comparison_commit}
 
 
 def _run_commit_pipeline_impl(
@@ -21815,36 +22036,18 @@ def _run_commit_pipeline_impl(
     )
 
     # ── Step 5: collect_and_stage_indicator ───────────────────────────
-    indicator_script = repo_root / "mu" / "tools" / "metrics" / "collect_l4_wave_indicators.py"
-    indicator_path = f"reports/l4_wave_indicators/{wave_id}.json"
-
-    if indicator_script.exists():
-        try:
-            _run(
-                ["python3", str(indicator_script), "--wave-id", wave_id,
-                 "--output", indicator_path],
-                cwd=repo_root, timeout=30,
-            )
-            indicator_full = repo_root / indicator_path
-            if not indicator_full.exists():
-                return {"status": "error", "step": "collect_and_stage_indicator",
-                        "errors": [f"Indicator artifact not created: {indicator_path}"],
-                        "steps_completed": result["steps_completed"]}
-            _run(["git", "add", "-f", "--", indicator_path], cwd=repo_root)
-            result["steps_completed"].append("collect_and_stage_indicator")
-            log(f"Step 5: indicator collected and staged at {indicator_path}")
-        except subprocess.CalledProcessError as exc:
-            return {"status": "error", "step": "collect_and_stage_indicator",
-                    "errors": [f"Indicator collection failed: {exc.stderr.strip()[:300]}"],
-                    "steps_completed": result["steps_completed"]}
-        except subprocess.TimeoutExpired:
-            return {"status": "error", "step": "collect_and_stage_indicator",
-                    "errors": ["Indicator collection timed out"],
-                    "steps_completed": result["steps_completed"]}
+    indicator_outcome = collect_and_stage_indicator(repo_root, wave_id=wave_id)
+    if indicator_outcome["status"] != "success":
+        return {**indicator_outcome, "steps_completed": result["steps_completed"]}
+    indicator_path = indicator_outcome["indicator_path"]
+    result["steps_completed"].append("collect_and_stage_indicator")
+    if indicator_outcome["comparison_commit"]:
+        log(
+            f"Step 5: indicator collected and staged at {indicator_path} "
+            f"against comparison commit {indicator_outcome['comparison_commit']}"
+        )
     else:
-        return {"status": "error", "step": "collect_and_stage_indicator",
-                "errors": [f"Indicator collector script not found: {indicator_script}"],
-                "steps_completed": result["steps_completed"]}
+        log(f"Step 5: indicator collected and staged at {indicator_path}")
 
     # ── Step 5b: reconcile indicator_artifact_ref in TASKS.md ─────────
     # The tracker note (Step 3) may reference a speculative indicator path.
