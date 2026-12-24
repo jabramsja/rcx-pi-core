@@ -147,6 +147,21 @@ def git(fixture, root, *args):
     return os.fsdecode(result.stdout).removesuffix("\n")
 
 
+def init_repository(fixture, root):
+    # classification_context drops every GIT_ variable, so the suite's
+    # GIT_CONFIG_PARAMETERS entries that turn off automatic maintenance and gc
+    # never reach these git processes. A commit then starts
+    # `git maintenance run --auto`, which current Git detaches, so it can
+    # still hold .git/objects/maintenance.lock after the commit returns, and
+    # snapshot() can list that lock and then fail to stat it. The repository's
+    # own configuration turns both off before the first commit. Copies and
+    # linked worktrees read that same configuration, so it holds for every
+    # later git process in them that does not set the keys itself.
+    git(fixture, root, "init", "-q")
+    git(fixture, root, "config", "maintenance.auto", "false")
+    git(fixture, root, "config", "gc.auto", "0")
+
+
 def row(fixture, name="WorkingRCX-merged", **changes):
     path = str(fixture.fleet / name)
     branch = "refs/heads/fixture/" + name
@@ -202,7 +217,7 @@ def classification_base(tmp_path_factory):
     # configuration, indexes, homes and newly registered linked worktrees.
     f = classification_context(tmp_path_factory.mktemp("classification-base"))
     f.primary.mkdir(parents=True)
-    git(f, f.primary, "init", "-q")
+    init_repository(f, f.primary)
     (f.primary / "tracked.txt").write_text("valuable tracked evidence\n")
     (f.primary / ".gitignore").write_text("ignored*\n")
     git(f, f.primary, "add", "tracked.txt", ".gitignore")
@@ -258,6 +273,35 @@ def test_classification_copies_keep_git_state_and_homes_independent(tmp_path, cl
     assert git(peer, peer.carrier, "cat-file", "-t", base.base) == "commit"
     assert snapshot(peer.root) == peer_before
     assert snapshot(base.root) == original
+
+
+def test_fixture_commits_start_no_automatic_maintenance_or_gc(fixture):
+    # The failing disposition sequence: a detached commit in a linked worktree,
+    # through git() and the fixture's own environment. The commit writes a
+    # trace2 child_start event for every child before it exits, so this check
+    # depends neither on timing nor on whether the Git version detaches.
+    f = fixture
+    # The fixture's own environment, without the caller's pytest options.
+    regression = SimpleNamespace(git=f.git, env={k: v for k, v in f.env.items() if k != "PYTEST_ADDOPTS"})
+    git(regression, f.target, "checkout", "--detach", f.base)
+    (f.target / "valuable.py").write_text("value = 42\n")
+    git(regression, f.target, "add", "valuable.py")
+    trace = f.root / "commit-trace2.json"
+    git(SimpleNamespace(git=f.git, env={**regression.env, "GIT_TRACE2_EVENT": str(trace)}),
+        f.target, "commit", "-qm", "detached useful history")
+    # A detached child may still be appending, so read only complete lines and
+    # keep only the commit's own events.
+    complete = trace.read_text().rpartition("\n")[0]
+    events = [json.loads(line) for line in complete.split("\n") if line]
+    commits = [e["sid"] for e in events if e["event"] == "cmd_name" and e["name"] == "commit"]
+    assert len(commits) == 1, events
+    children = [e["argv"] for e in events if e["event"] == "child_start" and e["sid"] == commits[0]]
+    assert [argv for argv in children if argv[1:2] in (["maintenance"], ["gc"])] == [], children
+    # The setting is in the configuration each copy and linked worktree reads,
+    # not in an environment that a helper may drop.
+    for root in (f.primary, f.carrier, f.target):
+        assert git(regression, root, "config", "--local", "--get", "maintenance.auto") == "false"
+        assert git(regression, root, "config", "--local", "--get", "gc.auto") == "0"
 
 
 def test_fresh_disposition_accounts_for_real_divergent_work_and_standalone_clone(fixture):
@@ -738,7 +782,7 @@ def test_cli_legacy_git_does_not_import_objects_from_local_promisor(fixture, leg
     f = fixture
     remote = f.root / "remote"
     remote.mkdir()
-    git(f, remote, "init", "-q")
+    init_repository(f, remote)
     (remote / "remote-only.txt").write_text("object absent from the carrier\n")
     git(f, remote, "add", "remote-only.txt")
     git(f, remote, "commit", "-qm", "remote-only evidence")

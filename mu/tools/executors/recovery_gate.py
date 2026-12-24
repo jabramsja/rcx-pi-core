@@ -4240,14 +4240,32 @@ def _landed_post_reentry_authority():
                 sys.modules[name] = original
 
 
-def _prepare_post_reentry_candidate_authority(
+class _LaunchBinding(NamedTuple):
+    """The launch-bound authority of a wave: its spec file and trusted identity."""
+
+    spec_path: Path
+    identity: dict[str, Any]
+    required: bool
+
+
+def _launch_spec_path(repo_root: Path, wave_id: str) -> Path:
+    """Return where the selected bus holds the wave's launch spec."""
+    return _bus_path(repo_root.resolve(), "meta", "candidate_authority", f"{wave_id}.spec.json")
+
+
+def _candidate_authority_launch_binding(
     repo_root: Path,
     *,
     wave_id: str,
-    plan_path: str,
-    result_payload: dict[str, Any],
-) -> tuple[dict[str, Any], str | None, list[str] | None]:
-    """Bind the retry to selected launch truth and verify its rebuilt receipt."""
+) -> tuple[dict[str, Any], dict[str, Any], _LaunchBinding | None]:
+    """Decide from the selected routing record and wave spec whether launch binds the wave.
+
+    Returns the routing record, the authority keys it carries, and ``None``
+    only for the legacy state: no launch metadata, a requirement that is absent
+    or exactly False, and no spec for the wave on the selected bus. Launch
+    metadata binds the wave whatever its ``required`` value. Every other state
+    raises, so each caller fails closed.
+    """
     route_path = _bus_path(repo_root, "meta", "post_merge_routing.json")
     route = _resolve_routing_record(repo_root, _active_bus_dir()) if route_path.exists() else {}
     if not isinstance(route, dict):
@@ -4257,9 +4275,7 @@ def _prepare_post_reentry_candidate_authority(
         for key in ("candidate_authority_required", "candidate_authority")
         if key in route
     }
-    expected_path = _bus_path(
-        repo_root.resolve(), "meta", "candidate_authority", f"{wave_id}.spec.json",
-    )
+    expected_path = _launch_spec_path(repo_root, wave_id)
     required = route.get("candidate_authority_required")
     # Explicit non-authority legacy routes retain their optional consumer. An
     # orphaned launch spec is not evidence that required authority was disabled.
@@ -4267,7 +4283,7 @@ def _prepare_post_reentry_candidate_authority(
         "candidate_authority" not in route and not expected_path.exists()
         and (required is False or "candidate_authority_required" not in route)
     ):
-        return carried, None, None
+        return route, carried, None
     metadata = route.get("candidate_authority")
     if not isinstance(metadata, dict) or not isinstance(metadata.get("required"), bool):
         raise ValueError("candidate authority requires launch metadata and a boolean requirement")
@@ -4287,15 +4303,55 @@ def _prepare_post_reentry_candidate_authority(
         spec_path = repo_root / spec_path
     if spec_path.resolve() != expected_path:
         raise ValueError("candidate authority spec_path does not belong to the selected wave/bus")
+    return route, carried, _LaunchBinding(expected_path, identity, required)
+
+
+def _load_launch_bound_spec(authority: Any, repo_root: Path, binding: _LaunchBinding) -> Any:
+    """Read the wave's launch spec and verify it against the launch-bound identity."""
+    spec = authority.load_authority_spec(binding.spec_path)
+    authority.verify_authority_spec_identity(repo_root, spec, binding.identity)
+    return spec
+
+
+def _launch_record_mismatch(route: dict[str, Any], spec: Any, *, wave_id: str) -> str:
+    """Return how the routing record and the launch spec are not one launch of the wave, or "".
+
+    This is the one comparison of wave and packet that both the post-reentry
+    retry and the Tier-3 repair list make: the spec and the routing record
+    name ``wave_id``, the wave that recovery runs for, and the routing record
+    names the spec's packet. The checks run in that order, and a later one
+    runs only when the earlier ones pass.
+    """
+    if spec.wave_id != wave_id:
+        return f"candidate authority spec belongs to wave {spec.wave_id!r}, not {wave_id!r}"
+    route_wave = normalize_wave_id(str(route.get("wave_name") or route.get("wave_id") or ""))
+    if route_wave != wave_id:
+        return f"candidate authority routing record names wave {route_wave!r}, not {wave_id!r}"
+    route_packet = _routing_plan_path(route)
+    if route_packet != spec.plan_path:
+        return (
+            f"candidate authority routing record names packet {route_packet!r}, "
+            f"not the spec's packet {spec.plan_path!r}"
+        )
+    return ""
+
+
+def _prepare_post_reentry_candidate_authority(
+    repo_root: Path,
+    *,
+    wave_id: str,
+    plan_path: str,
+    result_payload: dict[str, Any],
+) -> tuple[dict[str, Any], str | None, list[str] | None]:
+    """Bind the retry to selected launch truth and verify its rebuilt receipt."""
+    route, carried, binding = _candidate_authority_launch_binding(repo_root, wave_id=wave_id)
+    if binding is None:
+        return carried, None, None
 
     with _landed_post_reentry_authority() as authority:
-        spec = authority.load_authority_spec(expected_path)
-        authority.verify_authority_spec_identity(repo_root, spec, identity)
-        if (
-            spec.wave_id != wave_id or spec.plan_path != plan_path
-            or normalize_wave_id(str(route.get("wave_name") or route.get("wave_id") or "")) != wave_id
-            or _routing_plan_path(route) != spec.plan_path
-        ):
+        spec = _load_launch_bound_spec(authority, repo_root, binding)
+        # The retry's own packet, then the comparison the repair list shares.
+        if spec.plan_path != plan_path or _launch_record_mismatch(route, spec, wave_id=wave_id):
             raise ValueError("candidate authority wave/packet does not match the recovery route")
         authority.guard_candidate_scope_before_mutation(repo_root, spec)
         task_id = _post_reentry_resume_task_id(
@@ -4319,8 +4375,239 @@ def _prepare_post_reentry_candidate_authority(
             repo_root, Path(receipt["receipt_path"]), trusted_spec=recovery_spec,
             phase="phase_b", review_round="recovery-post-reentry",
         )
-    carried["candidate_authority_required"] = required
+    carried["candidate_authority_required"] = binding.required
     return carried, task_id, scope_files
+
+
+class _RepairList(NamedTuple):
+    """The wave's launch-bound candidate allowlist as Tier-3 repairs see it.
+
+    ``state`` is ``absent`` for a wave without a list (the legacy launch
+    state), ``bound`` when the list was read and verified, and ``unreadable``
+    for every other state; ``error`` then says why.
+    """
+
+    state: str
+    paths: frozenset[str] = frozenset()
+    error: str = ""
+
+
+def _unresolved_launch_entry(path: Path) -> Path | None:
+    """Return the entry that keeps a launch entry from resolving, or None.
+
+    None means ``path`` resolves, or is missing: ``lstat`` finds no directory
+    entry for it, and its parent is a directory or is missing in turn.
+    ``Path.exists()`` alone follows links and so reads a dangling link as
+    missing; here the entry found instead, ``path`` itself or a link above it,
+    is returned. An ``lstat`` error other than "no such entry" raises.
+    """
+    if path.exists():
+        return None
+    entry = path
+    while True:
+        try:
+            os.lstat(entry)
+        except FileNotFoundError:
+            parent = entry.parent
+            if parent == entry or parent.is_dir():
+                return None
+            entry = parent
+            continue
+        return entry
+
+
+def _load_repair_list(repo_root: Path, wave_id: str) -> _RepairList:
+    """Read the wave's launch-bound candidate allowlist for Tier-3 repairs.
+
+    Binding is decided as for the post-reentry retry: only from the selected
+    routing record and the wave's launch spec. Before that, each of the two
+    launch entries must resolve or be missing; one that is present but does
+    not resolve, such as a dangling link, makes the list unreadable, never
+    absent. The spec is read and verified by the running executor checkout's
+    landed authority, so candidate Python cannot widen it, and no receipt is
+    prepared. The list is read only when the routing record and the spec pass
+    the retry's comparison of wave and packet; any other launch record makes
+    it unreadable.
+    """
+    wave = normalize_wave_id(wave_id)
+    try:
+        for name, path in (
+            ("routing record", _bus_path(repo_root, "meta", "post_merge_routing.json")),
+            ("launch spec", _launch_spec_path(repo_root, wave)),
+        ):
+            entry = _unresolved_launch_entry(path)
+            if entry is not None:
+                raise ValueError(
+                    f"the wave's {name} does not load: {entry} is present but does not resolve"
+                )
+        route, _carried, binding = _candidate_authority_launch_binding(repo_root, wave_id=wave)
+        if binding is None:
+            return _RepairList("absent")
+        with _landed_post_reentry_authority() as authority:
+            spec = _load_launch_bound_spec(authority, repo_root, binding)
+        mismatch = _launch_record_mismatch(route, spec, wave_id=wave)
+        if mismatch:
+            raise ValueError(mismatch)
+        return _RepairList("bound", frozenset(spec.candidate_allowlist))
+    except Exception as exc:  # every state that does not verify refuses repairs
+        return _RepairList("unreadable", error=f"{type(exc).__name__}: {exc}")
+
+
+def _repair_target_file(repo_root: Path, raw_path: Any) -> str | None:
+    """Return the repo-relative file a repair path names, or None.
+
+    The path resolves exactly as the edit appliers resolve it, so a path
+    through the repository's ``tests/`` or ``tools/`` link names the file
+    under ``mu/``. A path that is not a string or that does not name a file
+    inside the repository gives None.
+    """
+    if not isinstance(raw_path, str):
+        return None
+    try:
+        relative = (repo_root / raw_path).resolve().relative_to(repo_root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    rel_path = relative.as_posix()
+    return None if rel_path in ("", ".") else rel_path
+
+
+def _edit_plan_paths(commands: Any) -> list[Any]:
+    """Return the file path of each structured edit a plan would apply."""
+    if not isinstance(commands, list):
+        return []
+    return [edit.get("file_path", "") for edit in commands if isinstance(edit, dict)]
+
+
+def _off_list_reason(repo_root: Path, repair_list: _RepairList, raw_paths: list[Any]) -> str:
+    """Name each of ``raw_paths`` whose file is not on the bound list, or return ""."""
+    outside: list[str] = []
+    for raw_path in raw_paths:
+        target = _repair_target_file(repo_root, raw_path)
+        if target is not None and target in repair_list.paths:
+            continue
+        if target is None:
+            outside.append(f"{raw_path!r} (not a file in the repository)")
+        elif target != raw_path:
+            outside.append(f"{raw_path!r} (the file {target!r})")
+        else:
+            outside.append(repr(raw_path))
+    if not outside:
+        return ""
+    return (
+        "it names files outside the wave's candidate allowlist, which the wave "
+        f"cannot commit: {', '.join(outside)}"
+    )
+
+
+def _repair_list_refusal(
+    repo_root: Path,
+    repair_list: _RepairList,
+    raw_paths: list[Any],
+    *,
+    repair: str,
+) -> str:
+    """Return why a repair that changes ``raw_paths`` is refused, or "" to run it.
+
+    A wave without a list runs as before. An unreadable list refuses every
+    repair. A bound list refuses the whole plan when any file it would change
+    or create is not on the list, and the reason names each such file.
+    """
+    if repair_list.state == "absent":
+        return ""
+    if repair_list.state != "bound":
+        return (
+            f"{repair} refused before any change: the wave's candidate allowlist "
+            f"cannot be read ({repair_list.error})"
+        )
+    reason = _off_list_reason(repo_root, repair_list, raw_paths)
+    return f"{repair} refused before any change: {reason}" if reason else ""
+
+
+def _delegate_repair_list_refusal(
+    repo_root: Path,
+    repair_list: _RepairList,
+    files_in_scope: list[Any],
+) -> str:
+    """Refuse a delegated plan that names files by wildcard or off the list.
+
+    Both reasons are collected before the refusal is returned, so a plan with
+    both names each wildcard entry and each named file outside the list.
+    """
+    if repair_list.state != "bound":
+        return _repair_list_refusal(
+            repo_root, repair_list, list(files_in_scope), repair="delegate_implementer",
+        )
+    wildcards = [path for path in files_in_scope if isinstance(path, str) and _has_hybrid_glob_meta(path)]
+    reasons = [
+        "a delegated plan must name each file one by one; wildcard entries: "
+        + ", ".join(repr(path) for path in wildcards)
+    ] if wildcards else []
+    off_list = _off_list_reason(
+        repo_root, repair_list, [path for path in files_in_scope if path not in wildcards],
+    )
+    if off_list:
+        reasons.append(off_list)
+    if not reasons:
+        return ""
+    return "delegate_implementer refused before any change: " + "; and ".join(reasons)
+
+
+def _delegate_plan_files(response: Any) -> list[Any]:
+    """Return each file a delegated plan names, normalized where it can be.
+
+    The list check reads every delegated plan, also one that the delegate
+    contract refuses, so its refusal names each file off the list whatever
+    else the plan breaks. For a plan the contract admits this is exactly the
+    contract's normalized ``files_in_scope``.
+    """
+    commands = response.get("commands") if isinstance(response, dict) else None
+    files: list[Any] = []
+    for command in commands if isinstance(commands, list) else []:
+        entries = command.get("files_in_scope") if isinstance(command, dict) else None
+        files.extend(
+            _normalize_hybrid_repo_relative(entry) or entry
+            for entry in (entries if isinstance(entries, list) else [])
+        )
+    return files
+
+
+def _delegate_refusal(list_refusal: str, detail: str) -> dict[str, Any]:
+    """Return a delegated plan's refusal; the list's reason, if any, comes first."""
+    if not list_refusal:
+        return {"ok": False, "detail": detail, "result_update": None}
+    return {
+        "ok": False,
+        "detail": f"{list_refusal}; and {detail}" if detail else list_refusal,
+        "result_update": None,
+        "repair_list_refused": True,
+    }
+
+
+def _repair_list_prompt_section(repair_list: _RepairList | None, prior_refusal: str) -> str:
+    """State the wave's list, or that it cannot be read, for the recovery agent."""
+    if repair_list is None or repair_list.state == "absent":
+        return ""
+    if repair_list.state == "bound":
+        lines = [
+            "Candidate allowlist (launch-bound for this wave):",
+            *[f"- {path}" for path in sorted(repair_list.paths)],
+            'An "edit" or "delegate_implementer" repair may change or create only '
+            "files on this list; the wave cannot commit a change outside it.",
+            "A plan naming any other file is refused as a whole before anything runs.",
+            "A path through the repository's tests/ or tools/ link names the file under mu/.",
+            'A "delegate_implementer" plan must name each file one by one, by its path under mu/ '
+            "or reports/ and not through that link; a wildcard is refused.",
+        ]
+    else:
+        lines = [
+            "Candidate allowlist: the wave's launch-bound list cannot be read "
+            f"({repair_list.error}).",
+            'Recovery refuses every "edit" and "delegate_implementer" repair while '
+            "the list cannot be read.",
+        ]
+    if prior_refusal:
+        lines.append(f"The previous iteration's repair was refused: {prior_refusal}")
+    return "\n".join(lines)
 
 
 def fix_post_reentry_needs_phase_b(repo_root: Path, **kw: Any) -> dict[str, Any]:
@@ -7265,8 +7552,19 @@ def recovery_command_diagnostic(
 def _build_diagnosis_prompt(
     result: dict[str, Any], wave_id: str, iteration: int,
     repo_root: Path,
+    *,
+    repair_list: _RepairList | None = None,
+    prior_refusal: str = "",
 ) -> str:
-    """Build a ~2K token diagnosis prompt for the configured recovery agent."""
+    """Build a ~2K token diagnosis prompt for the configured recovery agent.
+
+    For a wave with a candidate allowlist the prompt states the list (or that
+    it cannot be read) and any refusal of the previous iteration's repair.
+    Capping such a prompt never cuts that section, the fixed instructions or
+    the response format; only the diagnostics are trimmed. When that section
+    and the fixed text alone do not fit the cap, ``_RecoveryPromptOverCap`` is
+    raised and no prompt is returned.
+    """
     fc = result.get("failure_class", result.get("recovery", {}).get("failure_class", "unknown"))
     tier = result.get("tier", result.get("recovery", {}).get("tier", 3))
     step = _effective_result_step(result)
@@ -7300,6 +7598,8 @@ def _build_diagnosis_prompt(
         if anti_theater_context
         else "\n"
     )
+    repair_list_context = _repair_list_prompt_section(repair_list, prior_refusal)
+    repair_list_section = f"\n{repair_list_context}\n" if repair_list_context else ""
 
     # PIPELINE-FIX-34 (2026-06-20): align the advertised action menu with the
     # tier-3 bot_findings_pending gate, which requires a DURABLE structured edit.
@@ -7340,7 +7640,10 @@ remediation, and the shell action is rejected as a no-durable-edit hard failure.
 - "skip": cannot fix, return failure
 - "escalate": need human intervention"""
 
-    prompt = f"""You are a pipeline recovery agent. A pipeline step has failed and you must diagnose and fix it.
+    # The prompt is these three parts, in order. For a prompt that states the
+    # wave's list, capping trims only the middle one, the failure's
+    # diagnostics; see _cap_listed_recovery_prompt.
+    header = f"""You are a pipeline recovery agent. A pipeline step has failed and you must diagnose and fix it.
 
 Failure class: {fc}
 Tier: {tier}
@@ -7348,7 +7651,8 @@ Step: {step}
 Iteration: {iteration + 1}/{MAX_RECOVERY_ITERATIONS}
 Wave: {wave_id}
 
-{chr(10).join(command_context)}
+"""
+    diagnostics = f"""{chr(10).join(command_context)}
 
 Structured failure context:
 {chr(10).join(structured_context_lines)}
@@ -7360,7 +7664,8 @@ STDOUT (last 50 lines):
 {chr(10).join(stdout_lines)}
 
 Git status:
-{git_status}
+{git_status}"""
+    instructions = f"""
 {anti_theater_section}
 Do not run tools or shell commands yourself during this diagnosis turn.
 Use only the evidence above, decide the smallest honest next action, and
@@ -7392,9 +7697,11 @@ delegate_implementer rules:
 - Do NOT return raw validation shell, validation_commands, args, or unsupported fields.
 - validation_spec may use ONLY pytest_targeted with targets matching:
   - mu/tests/tools/test_*.py
-
+{repair_list_section}
 Safety: no rm -rf, no git push, no git reset --hard. Max 30s per command."""
-    return _cap_recovery_agent_prompt(prompt)
+    if repair_list_context:
+        return _cap_listed_recovery_prompt(header, diagnostics, instructions)
+    return _cap_recovery_agent_prompt(header + diagnostics + instructions)
 
 
 def _truncate_recovery_prompt_line(line: str) -> str:
@@ -7418,17 +7725,61 @@ def _tail_recovery_prompt_lines(text: Any, line_limit: int) -> list[str]:
     return [_truncate_recovery_prompt_line(line) for line in lines]
 
 
+_RECOVERY_PROMPT_CUT_MARKER = (
+    "\n\n[recovery prompt truncated to fit agent input limit; "
+    "middle omitted]\n\n"
+)
+_RECOVERY_PROMPT_LIST_OVER_CAP_REASON = (
+    "escalated before the diagnosis: the wave's candidate allowlist section and "
+    "the fixed instructions of the recovery prompt do not fit the recovery "
+    "agent's input limit, and recovery never delivers a prompt with part of the list"
+)
+
+
+class _RecoveryPromptOverCap(ValueError):
+    """A prompt that states the wave's list cannot fit the cap without cutting it."""
+
+
+def _omit_recovery_prompt_middle(text: str, limit: int) -> str:
+    """Cut ``text``, which is longer than ``limit``, to at most ``limit`` characters.
+
+    A third of the budget beside the marker comes from the start of ``text``
+    and the rest from its end. ``limit`` is at least the marker's length.
+    """
+    budget = limit - len(_RECOVERY_PROMPT_CUT_MARKER)
+    head_len = budget // 3
+    tail_len = budget - head_len
+    return (
+        text[:head_len].rstrip()
+        + _RECOVERY_PROMPT_CUT_MARKER
+        + text[len(text) - tail_len:].lstrip()
+    )
+
+
 def _cap_recovery_agent_prompt(prompt: str) -> str:
     if len(prompt) <= _RECOVERY_AGENT_PROMPT_MAX_CHARS:
         return prompt
-    marker = (
-        "\n\n[recovery prompt truncated to fit agent input limit; "
-        "middle omitted]\n\n"
-    )
-    budget = _RECOVERY_AGENT_PROMPT_MAX_CHARS - len(marker)
-    head_len = budget // 3
-    tail_len = budget - head_len
-    return prompt[:head_len].rstrip() + marker + prompt[-tail_len:].lstrip()
+    return _omit_recovery_prompt_middle(prompt, _RECOVERY_AGENT_PROMPT_MAX_CHARS)
+
+
+def _cap_listed_recovery_prompt(header: str, diagnostics: str, instructions: str) -> str:
+    """Cap a prompt that states the wave's list, cutting only its diagnostics.
+
+    ``header`` and ``instructions`` hold the fixed instructions, the response
+    format and the whole list section, and are never cut. A prompt within the
+    cap is returned unchanged. Otherwise the middle of ``diagnostics`` is
+    omitted, and marked, as ``_cap_recovery_agent_prompt`` cuts a prompt, so
+    that the prompt fits the cap. When ``header``, ``instructions`` and that
+    marker alone exceed the cap, no prompt with the whole list fits:
+    ``_RecoveryPromptOverCap`` is raised with a fixed reason instead.
+    """
+    prompt = header + diagnostics + instructions
+    if len(prompt) <= _RECOVERY_AGENT_PROMPT_MAX_CHARS:
+        return prompt
+    room = _RECOVERY_AGENT_PROMPT_MAX_CHARS - len(header) - len(instructions)
+    if room < len(_RECOVERY_PROMPT_CUT_MARKER):
+        raise _RecoveryPromptOverCap(_RECOVERY_PROMPT_LIST_OVER_CAP_REASON)
+    return header + _omit_recovery_prompt_middle(diagnostics, room) + instructions
 
 
 _RECOVERY_AGENT_ACTIONS = frozenset({
@@ -9107,17 +9458,25 @@ def _run_delegate_implementer_action(
     explanation: str,
     recovery_prompt_path: Any = None,
     verbose: bool = False,
+    repair_list: _RepairList | None = None,
 ) -> dict[str, Any]:
+    # The wave's list is checked first, before any status, baseline, helper
+    # process or validation, so a refused plan leaves the lane exactly as it
+    # was. Every delegated plan is checked, so one that is refused for another
+    # reason as well still names each file off the list.
+    if repair_list is None:
+        repair_list = _load_repair_list(repo_root, wave_id)
+    list_refusal = _delegate_repair_list_refusal(repo_root, repair_list, _delegate_plan_files(response))
     config = load_executor_config(repo_root)
     if not bool(config.get("hybrid_recovery_enabled", False)):
-        return {
-            "ok": False,
-            "detail": "hybrid_recovery_enabled is false; delegate_implementer is disabled",
-            "result_update": None,
-        }
+        return _delegate_refusal(
+            list_refusal, "hybrid_recovery_enabled is false; delegate_implementer is disabled",
+        )
     ok, delegate_payload, detail = _validate_delegate_implementer_payload(response)
     if not ok or delegate_payload is None:
-        return {"ok": False, "detail": detail, "result_update": None}
+        return _delegate_refusal(list_refusal, detail)
+    if list_refusal:
+        return _delegate_refusal(list_refusal, "")
     detail = _anti_theater_delegate_scope_rejection(repo_root, result, delegate_payload)
     if detail:
         return {"ok": False, "detail": detail, "result_update": None}
@@ -9388,6 +9747,42 @@ def _bot_findings_no_durable_edits_terminal(
     }
 
 
+def _tier3_escalated_terminal(
+    repo_root: Path,
+    *,
+    wave_id: str,
+    step: str,
+    fc: str,
+    iteration: int,
+    detail: str,
+    duration_s: float,
+    invocation_id: str,
+    loop_log: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Record the ``escalated`` terminal: recovery needs human intervention.
+
+    An agent's ``escalate`` ends here, and so does an iteration whose prompt
+    cannot state the wave's list whole (``_RecoveryPromptOverCap``).
+    """
+    loop_log.append({
+        "iteration": iteration, "action": "escalate",
+        "detail": detail, "duration_s": duration_s})
+    _log_tier3_attempt(repo_root, wave_id, step, fc, iteration,
+                       "escalate", "escalated", duration_s, detail,
+                       invocation_id=invocation_id)
+    _finish_recovery_status(
+        repo_root,
+        recovered=False,
+        exhausted=True,
+        outcome="escalated",
+        action="escalate",
+        detail=detail,
+        state="tier3_escalated",
+    )
+    return {"recovered": False, "exhausted": True,
+            "iterations": iteration, "log": loop_log}
+
+
 def _is_nonretryable_recovery_agent_failure(detail: str) -> bool:
     lowered = str(detail or "").lower()
     if not lowered:
@@ -9457,10 +9852,28 @@ def run_recovery_loop(
         )
         _update_recovery_status(repo_root, max_iterations=max_iterations)
 
+    # Read once, before any agent runs, so a repair this loop proposes is
+    # checked against the list as launch bound it.
+    repair_list = _load_repair_list(repo_root, wave_id)
+    prior_refusal = ""
     for i in range(max_iterations):
         iteration_t0 = time.monotonic()
         iteration_diagnostics = None
-        prompt = _build_diagnosis_prompt(result, wave_id, i, repo_root)
+        try:
+            prompt = _build_diagnosis_prompt(
+                result, wave_id, i, repo_root,
+                repair_list=repair_list, prior_refusal=prior_refusal,
+            )
+        except _RecoveryPromptOverCap as exc:
+            # The wave's list and the fixed instructions do not fit the agent's
+            # input limit. No agent gets part of the list: recovery escalates
+            # before this iteration's diagnosis, as an agent's escalate does.
+            return _tier3_escalated_terminal(
+                repo_root, wave_id=wave_id, step=step, fc=fc, iteration=i + 1,
+                detail=str(exc), duration_s=round(time.monotonic() - iteration_t0, 3),
+                invocation_id=invocation_id, loop_log=loop_log,
+            )
+        prior_refusal = ""
         try:
             agent_invocation = _resolve_recovery_agent_invocation(
                 repo_root,
@@ -9711,6 +10124,22 @@ def run_recovery_loop(
         explanation = response.get("explanation", "")
         policy_rejection = _anti_theater_response_policy_rejection(result, response)
         if policy_rejection:
+            # The policy ends recovery before any dispatch, but an edit or
+            # delegated plan it blocks is still checked against the wave's
+            # list: the recorded reason names each file off the list (or says
+            # that the list cannot be read) first, and then the policy's reason.
+            if action == "edit":
+                list_refusal = _repair_list_refusal(
+                    repo_root, repair_list, _edit_plan_paths(commands), repair="edit",
+                )
+            elif action == "delegate_implementer":
+                list_refusal = _delegate_repair_list_refusal(
+                    repo_root, repair_list, _delegate_plan_files(response),
+                )
+            else:
+                list_refusal = ""
+            if list_refusal:
+                policy_rejection = f"{list_refusal}; and {policy_rejection}"
             dur = round(time.monotonic() - iteration_t0, 3)
             loop_log.append({
                 "iteration": i + 1,
@@ -9815,24 +10244,11 @@ def run_recovery_loop(
             }
 
         if action == "escalate":
-            dur = round(time.monotonic() - iteration_t0, 3)
-            loop_log.append({
-                "iteration": i + 1, "action": "escalate",
-                "detail": explanation, "duration_s": dur})
-            _log_tier3_attempt(repo_root, wave_id, step, fc, i + 1,
-                               "escalate", "escalated", dur, explanation,
-                               invocation_id=invocation_id)
-            _finish_recovery_status(
-                repo_root,
-                recovered=False,
-                exhausted=True,
-                outcome="escalated",
-                action="escalate",
-                detail=explanation,
-                state="tier3_escalated",
+            return _tier3_escalated_terminal(
+                repo_root, wave_id=wave_id, step=step, fc=fc, iteration=i + 1,
+                detail=explanation, duration_s=round(time.monotonic() - iteration_t0, 3),
+                invocation_id=invocation_id, loop_log=loop_log,
             )
-            return {"recovered": False, "exhausted": True,
-                    "iterations": i + 1, "log": loop_log}
 
         if action == "skip":
             dur = round(time.monotonic() - iteration_t0, 3)
@@ -9863,7 +10279,10 @@ def run_recovery_loop(
                 response=response,
                 explanation=explanation,
                 recovery_prompt_path=agent_invocation.get("prompt_path"),
+                repair_list=repair_list,
             )
+            if delegate_result.get("repair_list_refused"):
+                prior_refusal = delegate_result["detail"]
             dur = round(time.monotonic() - iteration_t0, 3)
             loop_log.append({
                 "iteration": i + 1,
@@ -9964,7 +10383,21 @@ def run_recovery_loop(
         # return/continue ABOVE this point, so those legitimate non-edit recovery
         # paths are left untouched.
         if failure_class == FailureClass.BOT_FINDINGS_PENDING:
-            if action == "edit":
+            refusal = (
+                _repair_list_refusal(
+                    repo_root, repair_list, _edit_plan_paths(commands), repair="edit",
+                )
+                if action == "edit"
+                else ""
+            )
+            if refusal:
+                # Refused as a whole before any write; the dev terminal follows.
+                action_applied = False
+                loop_log.append({
+                    "iteration": i + 1, "action": "edit",
+                    "results": [refusal], "detail": explanation,
+                    "duration_s": round(time.monotonic() - iteration_t0, 3)})
+            elif action == "edit":
                 _update_recovery_status(
                     repo_root,
                     state="tier3_applying_edit",
@@ -9981,7 +10414,12 @@ def run_recovery_loop(
                 action_applied = False
             if not action_applied:
                 dur = round(time.monotonic() - iteration_t0, 3)
-                if action == "edit":
+                if refusal:
+                    detail = (
+                        f"tier-3 bot_findings_pending iter {i + 1}: action=\"edit\" "
+                        f"applied no durable structured edit ({refusal})"
+                    )
+                elif action == "edit":
                     detail = (
                         f"tier-3 bot_findings_pending iter {i + 1}: action=\"edit\" "
                         f"applied no durable structured edit (empty or failed "
@@ -10062,6 +10500,29 @@ def run_recovery_loop(
             action_applied = executed > 0 and all_ok and not blocked
 
         elif action == "edit":
+            refusal = _repair_list_refusal(
+                repo_root, repair_list, _edit_plan_paths(commands), repair="edit",
+            )
+            if refusal:
+                # Every file is checked before the first write, so a plan
+                # naming one other file leaves every file as it was.
+                dur = round(time.monotonic() - iteration_t0, 3)
+                loop_log.append({
+                    "iteration": i + 1, "action": "edit", "refused": True,
+                    "results": [refusal], "detail": refusal,
+                    "explanation": explanation, "duration_s": dur})
+                _log_tier3_attempt(
+                    repo_root, wave_id, step, fc, i + 1,
+                    "edit", "failed", dur, refusal,
+                    invocation_id=invocation_id,
+                )
+                _update_recovery_status(
+                    repo_root,
+                    state="tier3_repair_refused",
+                    detail=_excerpt(refusal),
+                )
+                prior_refusal = refusal
+                continue
             edit_results = []
             edit_successes = 0
             edit_failures = 0

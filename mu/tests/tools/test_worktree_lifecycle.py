@@ -103,13 +103,29 @@ def native_git(tmp_path, monkeypatch):
     return git, env
 
 
+def disable_automatic_maintenance(git, repository):
+    """Keep Git's automatic maintenance and gc out of a fixture repository.
+
+    The fixture environment drops the caller's GIT_ variables and sets its
+    own, so the shared test setting does not reach its Git processes. Without
+    these keys every commit, and every push into the bare repository, starts a
+    detached ``git maintenance run --auto`` that can hold or repack ``.git``
+    while a test inspects it. Copies and linked worktrees read the same
+    configuration.
+    """
+    git(repository, "config", "maintenance.auto", "false")
+    git(repository, "config", "gc.auto", "0")
+
+
 def make_native_base(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     git, env = native_git(root, monkeypatch)
     primary, remote = root / "WorkingRCX", root / "origin.git"
     primary.mkdir()
     git(primary, "init", "-b", "dev")
+    disable_automatic_maintenance(git, primary)
     git(primary, "init", "--bare", str(remote))
+    disable_automatic_maintenance(git, remote)
     (primary / "tracked").write_bytes(b"native code\n")
     (primary / ".gitignore").write_text(".agent_bus*/\n.scratch/\n")
     git(primary, "add", ".")
@@ -175,6 +191,44 @@ def test_native_base_copies_keep_history_index_remote_and_environment_independen
         assert peer_index.read_bytes() == peer_index_before
         assert {p: p.read_bytes() for p in template} == template
     assert os.environ["PATH"] == before_path
+
+
+def complete_trace2_events(trace):
+    """Return the complete JSON event lines of a trace2 event file.
+
+    A detached child may still be appending, so a final partial line is left out.
+    """
+    complete = trace.read_bytes().rpartition(b"\n")[0]
+    return [json.loads(line) for line in complete.split(b"\n") if line]
+
+
+def test_native_fixture_commit_and_push_start_no_automatic_maintenance_or_gc(native_lane, tmp_path):
+    # The parent Git process writes a trace2 child_start event for each child
+    # before it exits, and receive-pack in the bare repository writes its own
+    # events to the same file, so neither check depends on timing.
+    primary, lane, _, env = native_lane
+    remote = primary.parent / "origin.git"
+    regression_env = {k: v for k, v in env.items() if k != "PYTEST_ADDOPTS"}
+
+    def git(path, *args, trace=None):
+        run_env = regression_env if trace is None else {**regression_env, "GIT_TRACE2_EVENT": str(trace)}
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+            "-C", str(path), *args], check=True, capture_output=True, env=run_env).stdout
+
+    (lane / "tracked").write_bytes(b"history without automatic maintenance\n")
+    git(lane, "add", "tracked")
+    commit_trace, push_trace = tmp_path / "commit-trace2.json", tmp_path / "push-trace2.json"
+    git(lane, "commit", "-qm", "maintenance-free history", trace=commit_trace)
+    git(lane, "push", "-q", "origin", "HEAD:refs/heads/maintenance-free", trace=push_trace)
+    for trace, command in ((commit_trace, "commit"), (push_trace, "receive-pack")):
+        events = complete_trace2_events(trace)
+        assert [e["name"] for e in events if e["event"] == "cmd_name"].count(command) == 1, events
+        children = [e["argv"] for e in events if e["event"] == "child_start"]
+        assert [argv for argv in children if argv[1:2] in (["maintenance"], ["gc"])] == [], children
+    # The keys sit in the configuration the copies and the linked worktree read.
+    for repository in (primary, lane, remote):
+        assert git(repository, "config", "--local", "--get", "maintenance.auto") == b"false\n"
+        assert git(repository, "config", "--local", "--get", "gc.auto") == b"0\n"
 
 
 def register_from_exited_owner(lane, env, *, status="stopped", result=None,

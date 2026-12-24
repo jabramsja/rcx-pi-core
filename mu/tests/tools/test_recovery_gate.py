@@ -17121,6 +17121,1099 @@ def test_post_reentry_explicit_optional_authority_remains_optional(post_reentry_
         assert receipt_path is None
 
 
+# ---------------------------------------------------------------------------
+# REPAIRS STAY ON THE LIST: Tier-3 repairs of a wave with a launch-bound list
+# ---------------------------------------------------------------------------
+
+# A real child process answers each diagnosis: it records the prompt it was
+# given and prints the reply the test chose.
+_REPAIR_LIST_AGENT = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n"
+    "sys.stdout.write(sys.argv[2])\n"
+)
+# The steps a delegated repair runs after its checks, ending in the helper
+# process and its validation.
+_REPAIR_LIST_HELPER_STEPS = (
+    "_capture_hybrid_checkpoint", "_load_phase_b_implementer_module", "_run_hybrid_validation_spec",
+)
+
+
+@pytest.fixture
+def repair_list_wave(tmp_path, monkeypatch):
+    """A real repository whose wave has a launch-bound candidate allowlist.
+
+    Recovery decides binding and reads the list through the landed authority of
+    the repository's committed executor sources, as in production. Tests supply
+    only the agent's replies and, where a delegated repair may run, its helper
+    boundary. Every process recovery starts is recorded.
+    """
+    import candidate_authority as ca
+    import executor_common as ec
+
+    # This regression's Git processes get no repository selectors and no
+    # pytest options from the caller; the shared maintenance settings stay.
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS"):
+        monkeypatch.delenv(name, raising=False)
+    repo = tmp_path.resolve() / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout
+
+    wave_id = "recovery-repairs-on-list-test-2026-12-24"
+    plan_path = "reports/control_plane/plan.md"
+    indicator = f"reports/l4_wave_indicators/{wave_id}.json"
+    for rel_path, text in {
+        "TASKS.md": "# TASKS\n",
+        plan_path: f"Wave ID: {wave_id}\n",
+        "src/listed.txt": "listed base\n",
+        "src/outside.txt": "outside base\n",
+        "mu/tests/tools/test_listed.py": "def test_listed():\n    assert True\n",
+        "mu/tests/tools/test_outside.py": "def test_outside():\n    assert True\n",
+        "mu/tools/executors/listed_tool.py": "LISTED = 'base'\n",
+    }.items():
+        (repo / rel_path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel_path).write_text(text)
+    # The links of WorkingRCX: a path through tests/ or tools/ names a mu/ file.
+    (repo / "tests").symlink_to("mu/tests")
+    (repo / "tools").symlink_to("mu/tools")
+    executors = repo / "mu" / "tools" / "executors"
+    for name in ("candidate_authority", "executor_common", "phase_b_executor"):
+        (executors / f"{name}.py").write_bytes((_EXECUTORS_DIR / f"{name}.py").read_bytes())
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    git("config", "commit.gpgsign", "false")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    bus = ".agent_bus-repairs-on-list"
+    with (repo / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(f"\n/{bus}/\n/.agent_bus/\n/.scratch/\n")
+    (repo / bus).mkdir()
+    allowlist = [
+        "TASKS.md", plan_path, indicator, "src/listed.txt",
+        "mu/tests/tools/test_listed.py", "mu/tools/executors/listed_tool.py",
+    ]
+    spec = ca.CandidateAuthoritySpec.from_mapping({
+        "wave_id": wave_id,
+        "comparison_commit": base,
+        "candidate_allowlist": allowlist,
+        "plan_path": plan_path,
+        "phase": "phase_b",
+        "review_round": "r1",
+        "indicator_artifact_ref": indicator,
+        "indicator_collection_command": (
+            "python3 tools/metrics/collect_l4_wave_indicators.py "
+            f"--wave-id {wave_id} --output {indicator}"
+        ),
+        "wave_class": "L4_ENABLER",
+        "require_l4_staged": True,
+        "reviewer_agent": "codex",
+    })
+    spec_path = ca.write_authority_spec(repo, spec, bus_dir=bus)
+    route = {
+        "decision": "ROUTE_PHASE_B", "summary": "selected launch",
+        "wave_name": wave_id, "task_id": "[RECOVERY-REPAIRS-ON-LIST]",
+        "tracked_packet": plan_path,
+        "candidate_authority_required": True,
+        "candidate_authority": {
+            "required": True, "precommit_inventory": True,
+            "spec_path": str(spec_path),
+            "spec_identity": ca.authority_spec_identity(repo, spec, authority_required=True),
+        },
+    }
+    route_path = ec.routing_record_path(repo, bus)
+    route_path.write_text(json.dumps(route))
+    monkeypatch.setattr(rg_mod, "SCRIPT_DIR", executors)
+
+    agent = SimpleNamespace(replies=[], prompts=[], count=0)
+    prompts_dir = tmp_path / "agent-prompts"
+    prompts_dir.mkdir()
+
+    def answer(*replies):
+        """Answer the next diagnoses, in order, with ``replies``."""
+        agent.replies = [json.dumps(reply) for reply in replies]
+        agent.prompts = []
+
+    def invocation(repo_root, *args, **kwargs):
+        agent.count += 1
+        prompt_file = prompts_dir / f"prompt-{agent.count}.txt"
+        reply = agent.replies[len(agent.prompts)]
+        agent.prompts.append(prompt_file)
+        prompt = kwargs.get("prompt", "")
+        return {
+            "bridge_adapters": SimpleNamespace(_normalize_stdout_for_adapter=lambda _spec, _cmd, text: text),
+            "spec": SimpleNamespace(name="codex", prompt_via_stdin=True, timeout_s=60),
+            "cmd": [sys.executable, "-I", "-B", "-c", _REPAIR_LIST_AGENT, str(prompt_file), reply],
+            "env": {},
+            "command_label": "scripted recovery agent",
+            "prompt_input": prompt,
+            "prompt_path": _write_mock_recovery_prompt(
+                repo_root, Path(".scratch/recovery_agent_test-prompt.txt"), prompt),
+        }
+
+    monkeypatch.setattr(rg_mod, "_resolve_recovery_agent_invocation", invocation)
+
+    spawned = []
+    original_init = subprocess.Popen.__init__
+
+    def recording_init(self, *args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        parts = command if isinstance(command, (list, tuple)) else [command]
+        spawned.append([os.fsdecode(part) for part in parts])
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", recording_init)
+    agent_prefix = [sys.executable, "-I", "-B", "-c", _REPAIR_LIST_AGENT]
+
+    def helpers():
+        """Every process recovery started other than Git and the scripted agent."""
+        return [argv for argv in spawned if Path(argv[0]).name != "git" and argv[:5] != agent_prefix]
+
+    def agent_runs():
+        return [argv for argv in spawned if argv[:5] == agent_prefix]
+
+    def forbid_helper_steps():
+        """Fail on any step a delegated repair runs after its checks."""
+        attempted = []
+
+        def refused(name):
+            def boundary(*args, **kwargs):
+                attempted.append(name)
+                raise AssertionError(f"{name} ran for a refused repair")
+            return boundary
+
+        for name in _REPAIR_LIST_HELPER_STEPS:
+            monkeypatch.setattr(rg_mod, name, refused(name))
+        return attempted
+
+    def allow_delegate(mutate_path):
+        """Supply the helper boundary of a delegated repair that runs as on dev."""
+        module = FakeHybridImplementerModule(mutate_path=mutate_path)
+        monkeypatch.setattr(rg_mod, "_load_phase_b_implementer_module", lambda _root: module)
+        monkeypatch.setattr(rg_mod, "load_relevant_learnings", lambda *args, **kwargs: "")
+        monkeypatch.setattr(rg_mod, "_run_hybrid_validation_spec", lambda *args, **kwargs: {
+            "validator": "pytest_targeted", "command": [sys.executable, "-m", "pytest"],
+            "targets": [mutate_path], "stdout": "", "stderr": "", "exit_code": 0, "passed": True,
+        })
+        return module
+
+    def failure(**changes):
+        return {"status": "failed", "step": "phase_b_executor",
+                "stderr": "FAILED mu/tests/tools/test_outside.py::test_outside", "stdout": "", **changes}
+
+    def recover(result=None, *, max_iterations=1):
+        return rg_mod.run_recovery_loop(
+            repo, result or failure(), wave_id, max_iterations=max_iterations, bus_dir=bus)
+
+    def tracked_state():
+        """Tracked bytes (link targets for links), HEAD and status, all read NUL-delimited."""
+        files = {}
+        for name in git("ls-files", "-z").split(b"\0"):
+            if name:
+                path = repo / os.fsdecode(name)
+                files[name] = os.readlink(path) if path.is_symlink() else path.read_bytes()
+        return (files, git("rev-parse", "--verify", "HEAD^{commit}"),
+                git("status", "--porcelain=v1", "-z", "--untracked-files=all"))
+
+    def logged_details():
+        log = json.loads((repo / bus / "recovery" / "recovery_log.json").read_text())
+        return [attempt["detail"] for attempt in log["attempts"]]
+
+    def write_route(record):
+        if record is None:
+            route_path.unlink()
+        else:
+            route_path.write_text(json.dumps(record))
+
+    return SimpleNamespace(
+        repo=repo, git=git, bus=bus, wave_id=wave_id, plan_path=plan_path, ca=ca, ec=ec,
+        spec=spec, spec_path=spec_path, allowlist=sorted(allowlist), route=route,
+        write_route=write_route, answer=answer, agent=agent, helpers=helpers, agent_runs=agent_runs,
+        forbid_helper_steps=forbid_helper_steps, allow_delegate=allow_delegate, failure=failure,
+        recover=recover, tracked_state=tracked_state, logged_details=logged_details,
+    )
+
+
+def _repair_list_prompt(f, index):
+    return f.agent.prompts[index].read_text()
+
+
+def _repair_list_edit(*edits, explanation="bounded repair"):
+    return {"action": "edit", "commands": [
+        {"file_path": path, "old_text": old, "new_text": new} for path, old, new in edits
+    ], "explanation": explanation}
+
+
+def _repair_list_delegate(*files_in_scope):
+    return make_delegate_response(files_in_scope=list(files_in_scope), validation_spec=[
+        {"validator": "pytest_targeted", "targets": ["mu/tests/tools/test_listed.py"]}])
+
+
+def test_repair_list_refuses_offlist_test_delegate_after_wave_commit(repair_list_wave, monkeypatch, tmp_path):
+    # Case (a): the wave's own commit is made and its continuation record is
+    # accepted; a delegated repair of a test file outside the list must leave
+    # both exactly as they were.
+    f = repair_list_wave
+    branch_prefix = "fixture"
+    target_branch = f"{branch_prefix}/{f.wave_id}"
+    f.git("checkout", "-q", "-b", target_branch)
+    (f.repo / "src" / "listed.txt").write_text("listed: the wave's committed change\n")
+    f.git("add", "src/listed.txt")
+    f.git("commit", "-q", "-m", "the wave's own commit")
+    commit_sha = f.git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    commit_mod = load_module("commit_executor_repairs_on_list", _EXECUTORS_DIR / "commit_executor.py")
+    handoff = {"wave_id": f.wave_id, "branch_prefix": branch_prefix, "tracked_packet": f.plan_path}
+    handoff_path = tmp_path / "handoff.json"
+    handoff_path.write_text(json.dumps(handoff))
+    commit_mod.write_continuation_record(
+        f.ec.agent_bus_path(f.repo, f.bus, "executors", f"commit_executor_{f.wave_id}.json"),
+        handoff_sha=commit_mod.handoff_sha(handoff), target_branch=target_branch,
+        commit_sha=commit_sha, receipt_decision="COMMIT_GO",
+        steps_completed=["validate_inputs", "git_commit"],
+    )
+
+    def resume_check():
+        """Run the real --resume-continuation check; return its exit and what reached the pipeline."""
+        reached = []
+        with monkeypatch.context() as scoped:
+            scoped.setattr(commit_mod, "run_commit_pipeline",
+                           lambda handoff, **kwargs: reached.append(handoff) or {"status": "success"})
+            scoped.setattr(sys, "argv", ["commit_executor.py", "--handoff", str(handoff_path),
+                                         "--bus-dir", f.bus, "--resume-continuation"])
+            scoped.chdir(f.repo)
+            exit_code = commit_mod.main()
+        return exit_code, reached
+
+    assert resume_check() == (0, [handoff])
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(_repair_list_delegate("mu/tests/tools/test_outside.py"))
+    out = f.recover(f.failure(executor="commit_executor", step="ci_checks"))
+    assert out["recovered"] is False, out
+    detail = out["log"][0]["detail"]
+    assert detail.startswith("delegate_implementer refused before any change"), detail
+    assert "'mu/tests/tools/test_outside.py'" in detail
+    assert detail in f.logged_details()
+    assert attempted == [] and f.helpers() == []
+    assert len(f.agent_runs()) == 1
+    assert f.tracked_state() == before
+    assert f.git("rev-parse", "--verify", "HEAD^{commit}").decode().strip() == commit_sha
+    assert resume_check() == (0, [handoff])
+
+
+@pytest.mark.parametrize(("file_path", "named"), [
+    ("src/outside.txt", "'src/outside.txt'"),
+    ("tests/tools/test_outside.py", "'tests/tools/test_outside.py' (the file 'mu/tests/tools/test_outside.py')"),
+])
+def test_repair_list_refuses_offlist_edit_and_tells_the_next_iteration(repair_list_wave, file_path, named):
+    # Case (b), through a direct path and through the tests/ link.
+    f = repair_list_wave
+    target = f.repo / file_path
+    original = target.read_bytes()
+    before = f.tracked_state()
+    edit = _repair_list_edit((file_path, original.decode().splitlines()[0], "changed by recovery"))
+    f.answer(edit, edit)
+    out = f.recover(max_iterations=2)
+    assert out["recovered"] is False and out["exhausted"] is True, out
+    details = [entry["detail"] for entry in out["log"]]
+    assert len(details) == 2 and all(named in detail for detail in details), details
+    assert details[0].startswith("edit refused before any change")
+    assert details == f.logged_details()
+    assert target.read_bytes() == original
+    assert f.tracked_state() == before
+    assert f.helpers() == []
+    # Where recovery has another iteration, its agent gets the reason.
+    assert "previous iteration's repair was refused" not in _repair_list_prompt(f, 0)
+    assert f"The previous iteration's repair was refused: {details[0]}" in _repair_list_prompt(f, 1)
+
+
+@pytest.mark.parametrize("failure_class", [None, "bot_findings_pending"])
+def test_repair_list_refuses_mixed_edit_plan_as_a_whole(repair_list_wave, failure_class):
+    # Case (c): on dev the generic path writes one edit at a time, so the
+    # listed file would change before the other edit is reached.
+    f = repair_list_wave
+    listed, outside = f.repo / "src" / "listed.txt", f.repo / "src" / "outside.txt"
+    originals = (listed.read_bytes(), outside.read_bytes())
+    before = f.tracked_state()
+    f.answer(_repair_list_edit(("src/listed.txt", "listed base", "listed changed"),
+                               ("src/outside.txt", "outside base", "outside changed")))
+    changes = {"failure_class": failure_class} if failure_class else {}
+    out = f.recover(f.failure(**changes))
+    assert out["recovered"] is False, out
+    detail = out["log"][-1]["detail"]
+    assert "'src/outside.txt'" in detail and "'src/listed.txt'" not in detail, detail
+    assert (listed.read_bytes(), outside.read_bytes()) == originals
+    assert f.tracked_state() == before
+    if failure_class:
+        # A refused bot-finding repair ends as on dev.
+        assert out["exhausted"] is True and out["log"][-1]["no_durable_edits"] is True
+
+
+def test_repair_list_runs_listed_edit_as_on_dev(repair_list_wave):
+    # Case (d), the edit.
+    f = repair_list_wave
+    f.answer(_repair_list_edit(("src/listed.txt", "listed base", "listed repaired")))
+    out = f.recover()
+    assert out["recovered"] is True, out
+    assert (f.repo / "src" / "listed.txt").read_text() == "listed repaired\n"
+    assert out["log"][0]["results"] == [f"edited {f.repo / 'src' / 'listed.txt'}"]
+
+
+def test_repair_list_runs_listed_delegate_as_on_dev(repair_list_wave):
+    # Case (d), the delegated repair: it reaches the helper and its audits.
+    f = repair_list_wave
+    module = f.allow_delegate("mu/tests/tools/test_listed.py")
+    f.answer(_repair_list_delegate("mu/tests/tools/test_listed.py"))
+    out = f.recover()
+    assert out["recovered"] is True, out
+    assert len(module.invoke_calls) == 1
+    assert (f.repo / "mu" / "tests" / "tools" / "test_listed.py").read_text() == "after recovery\n"
+    assert out["log"][0]["final_drift"] == ["mu/tests/tools/test_listed.py"]
+
+
+@pytest.mark.parametrize(("link_path", "listed"), [
+    ("tests/tools/test_listed.py", "mu/tests/tools/test_listed.py"),
+    ("tools/executors/listed_tool.py", "mu/tools/executors/listed_tool.py"),
+])
+def test_repair_list_edit_through_repository_link_runs_as_on_dev(repair_list_wave, link_path, listed):
+    # Case (e): the link names the listed file under mu/.
+    f = repair_list_wave
+    old = (f.repo / listed).read_text().splitlines()[0]
+    f.answer(_repair_list_edit((link_path, old, "# repaired through the link")))
+    out = f.recover()
+    assert out["recovered"] is True, out
+    assert (f.repo / listed).read_text().splitlines()[0] == "# repaired through the link"
+
+
+def test_repair_list_refuses_wildcard_delegate(repair_list_wave):
+    # Case (f): the pattern matches a listed test file and one outside the list.
+    f = repair_list_wave
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(_repair_list_delegate("mu/tests/tools/test_*.py"))
+    out = f.recover()
+    assert out["recovered"] is False, out
+    detail = out["log"][0]["detail"]
+    assert "wildcard entries: 'mu/tests/tools/test_*.py'" in detail, detail
+    assert attempted == [] and f.helpers() == []
+    assert f.tracked_state() == before
+
+
+@pytest.mark.parametrize(("files_in_scope", "named", "not_named"), [
+    (("mu/tests/tools/test_*.py", "mu/tests/tools/test_outside.py"),
+     ("wildcard entries: 'mu/tests/tools/test_*.py'",
+      "which the wave cannot commit: 'mu/tests/tools/test_outside.py'"), ()),
+    (("mu/tests/tools/test_listed.py", "mu/tests/tools/test_*.py", "mu/tests/tools/test_outside.py"),
+     ("wildcard entries: 'mu/tests/tools/test_*.py'",
+      "which the wave cannot commit: 'mu/tests/tools/test_outside.py'"),
+     ("'mu/tests/tools/test_listed.py'",)),
+    (("mu/tests/tools/test_listed.py", "mu/tests/tools/test_outside.py"),
+     ("which the wave cannot commit: 'mu/tests/tools/test_outside.py'",),
+     ("'mu/tests/tools/test_listed.py'", "wildcard")),
+], ids=["wildcard_and_offlist", "listed_wildcard_and_offlist", "listed_and_offlist"])
+def test_repair_list_mixed_delegate_plan_names_each_file_and_tells_the_next_iteration(
+    repair_list_wave, files_in_scope, named, not_named,
+):
+    # Cases (a) and (f) in one plan: every reason is collected before the
+    # refusal, so it names each wildcard entry and each named file outside the
+    # list, and the next iteration's prompt carries the whole reason.
+    f = repair_list_wave
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    plan = _repair_list_delegate(*files_in_scope)
+    f.answer(plan, plan)
+    out = f.recover(max_iterations=2)
+    assert out["recovered"] is False and out["exhausted"] is True, out
+    details = [entry["detail"] for entry in out["log"]]
+    assert len(details) == 2 and details[0] == details[1], details
+    assert details[0].startswith("delegate_implementer refused before any change: "), details[0]
+    assert all(fragment in details[0] for fragment in named), details[0]
+    assert not any(fragment in details[0] for fragment in not_named), details[0]
+    assert details == f.logged_details()
+    assert attempted == [] and f.helpers() == []
+    assert f.tracked_state() == before
+    assert "previous iteration's repair was refused" not in _repair_list_prompt(f, 0)
+    assert f"The previous iteration's repair was refused: {details[0]}" in _repair_list_prompt(f, 1)
+
+
+@pytest.mark.parametrize(("files_in_scope", "disabled", "expected", "carried"), [
+    (("mu/tests/tools/test_outside.py", "mu/host/core.py"), False,
+     "delegate_implementer refused before any change: it names files outside the wave's candidate "
+     "allowlist, which the wave cannot commit: 'mu/tests/tools/test_outside.py', 'mu/host/core.py'; "
+     "and hybrid files_in_scope targets denied prefix: mu/host/core.py", True),
+    (("mu/tests/tools/test_outside.py",), True,
+     "delegate_implementer refused before any change: it names files outside the wave's candidate "
+     "allowlist, which the wave cannot commit: 'mu/tests/tools/test_outside.py'; "
+     "and hybrid_recovery_enabled is false; delegate_implementer is disabled", True),
+    (("mu/tests/tools/test_listed.py",), True,
+     "hybrid_recovery_enabled is false; delegate_implementer is disabled", False),
+], ids=["contract_breach_and_offlist", "delegation_off_and_offlist", "delegation_off_on_list"])
+def test_repair_list_checks_a_delegate_refused_for_another_reason(
+    repair_list_wave, files_in_scope, disabled, expected, carried,
+):
+    # Every delegated plan is checked against the list first, so a plan that
+    # is refused for another reason as well still names each file off the
+    # list, and the next prompt carries the whole reason. A plan on the list
+    # keeps the other reason alone, as on dev.
+    f = repair_list_wave
+    if disabled:
+        (f.repo / "mu" / "tools" / "executors" / "executor_config.json").write_text(
+            json.dumps({"hybrid_recovery_enabled": False}))
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    plan = _repair_list_delegate(*files_in_scope)
+    f.answer(plan, plan)
+    out = f.recover(max_iterations=2)
+    assert out["recovered"] is False and out["exhausted"] is True, out
+    details = [entry["detail"] for entry in out["log"]]
+    assert details == [expected, expected], details
+    assert details == f.logged_details()
+    assert attempted == [] and f.helpers() == []
+    assert f.tracked_state() == before
+    prompt = _repair_list_prompt(f, 1)
+    assert (f"The previous iteration's repair was refused: {expected}" in prompt) is carried
+    assert ("previous iteration's repair was refused" in prompt) is carried
+
+
+@pytest.mark.parametrize("legacy", [
+    "route_without_metadata", "requirement_false", "no_route", "no_spec_directory", "no_meta_directory",
+])
+def test_repair_list_absent_runs_edit_and_delegate_as_on_dev(repair_list_wave, legacy):
+    # Case (g): only the legacy state is a wave without a list. A launch entry
+    # is missing when it has no directory entry, also where a directory above
+    # it under the bus is missing.
+    f = repair_list_wave
+    route = {key: value for key, value in f.route.items()
+             if key not in ("candidate_authority", "candidate_authority_required")}
+    if legacy == "requirement_false":
+        route["candidate_authority_required"] = False
+    f.write_route(None if legacy in ("no_route", "no_meta_directory") else route)
+    f.spec_path.unlink()
+    if legacy in ("no_spec_directory", "no_meta_directory"):
+        f.spec_path.parent.rmdir()
+    if legacy == "no_meta_directory":
+        f.spec_path.parent.parent.rmdir()
+    result = f.failure()
+    dev_prompt = rg_mod._build_diagnosis_prompt(result, f.wave_id, 0, f.repo)  # ANTICHEAT_OK: the prompt recovery builds with no list, compared with the one the agent received
+    f.answer(_repair_list_edit(("src/outside.txt", "outside base", "outside repaired")))
+    out = f.recover(result)
+    assert out["recovered"] is True, out
+    assert (f.repo / "src" / "outside.txt").read_text() == "outside repaired\n"
+    assert _repair_list_prompt(f, 0) == dev_prompt
+    assert "Candidate allowlist" not in dev_prompt
+    module = f.allow_delegate("mu/tests/tools/test_outside.py")
+    f.answer(_repair_list_delegate("mu/tests/tools/test_outside.py"))
+    out = f.recover()
+    assert out["recovered"] is True, out
+    assert len(module.invoke_calls) == 1
+
+
+@pytest.mark.parametrize("repair", ["edit", "delegate"])
+@pytest.mark.parametrize("state", ["spec_removed", "required_without_metadata_or_spec", "spec_without_metadata"])
+def test_repair_list_unreadable_refuses_before_anything_runs(repair_list_wave, state, repair):
+    # Case (h): the repair names only listed files, so the list's state alone refuses it.
+    f = repair_list_wave
+    if state != "spec_without_metadata":
+        f.spec_path.unlink()
+    if state != "spec_removed":
+        route = {key: value for key, value in f.route.items()
+                 if key not in ("candidate_authority", "candidate_authority_required")}
+        if state == "required_without_metadata_or_spec":
+            route["candidate_authority_required"] = True
+        f.write_route(route)
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(_repair_list_edit(("src/listed.txt", "listed base", "listed changed"))
+             if repair == "edit" else _repair_list_delegate("mu/tests/tools/test_listed.py"))
+    out = f.recover()
+    assert out["recovered"] is False, out
+    detail = out["log"][0]["detail"]
+    assert "refused before any change: the wave's candidate allowlist cannot be read" in detail, detail
+    assert attempted == [] and f.helpers() == []
+    assert f.tracked_state() == before
+    assert "the wave's launch-bound list cannot be read" in _repair_list_prompt(f, 0)
+
+
+@pytest.mark.parametrize("repair", ["edit", "delegate"])
+@pytest.mark.parametrize("entry", ["route_link", "spec_link", "spec_directory_link"])
+def test_repair_list_dangling_launch_entry_refuses_before_anything_runs(repair_list_wave, entry, repair):
+    # Case (h): a launch entry that is present but does not resolve is not a
+    # missing one. Path.exists() reads a dangling link as missing, so each
+    # state would otherwise read as a wave without a list.
+    f = repair_list_wave
+    f.spec_path.unlink()
+    if entry == "route_link":
+        # A dangling routing-record link, and no spec.
+        dangling = f.ec.routing_record_path(f.repo, f.bus)
+        f.write_route(None)
+    else:
+        # A routing record without launch metadata, beside a dangling link at
+        # the spec or in place of the spec's directory.
+        f.write_route({key: value for key, value in f.route.items()
+                       if key not in ("candidate_authority", "candidate_authority_required")})
+        dangling = f.spec_path if entry == "spec_link" else f.spec_path.parent
+        if entry == "spec_directory_link":
+            dangling.rmdir()
+    dangling.symlink_to(f"{dangling.name}.gone")
+    assert dangling.is_symlink() and not dangling.exists()
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(_repair_list_edit(("src/listed.txt", "listed base", "listed changed"))
+             if repair == "edit" else _repair_list_delegate("mu/tests/tools/test_listed.py"))
+    out = f.recover()
+    assert out["recovered"] is False, out
+    detail = out["log"][0]["detail"]
+    assert "refused before any change: the wave's candidate allowlist cannot be read" in detail, detail
+    assert f"{dangling} is present but does not resolve" in detail, detail
+    assert attempted == [] and f.helpers() == []
+    assert f.tracked_state() == before
+    assert "the wave's launch-bound list cannot be read" in _repair_list_prompt(f, 0)
+
+
+# Each further state that does not verify, and what its refusal reports.
+_REPAIR_LIST_UNVERIFIED_REASONS = {
+    "widened_spec": ("does not match launch-bound identity", "candidate_allowlist"),
+    "spec_of_another_wave": ("does not match launch-bound identity", "wave_id"),
+    "launch_bound_spec_of_another_wave": ("spec belongs to wave 'another-wave-2026-12-24'",),
+    "spec_of_another_bus": ("spec_path does not belong to the selected wave/bus",),
+    "unloadable_route": ("Routing record is not valid JSON",),
+    "non_bool_requirement": ("requirement disagrees with launch metadata",),
+    "requirement_disagrees": ("requirement disagrees with launch metadata",),
+    "spec_not_json": ("authority spec is not JSON",),
+    "spec_empty_file": ("authority spec is not JSON",),
+    "spec_empty_object": ("candidate allowlist cannot be empty",),
+}
+
+
+@pytest.mark.parametrize("damage", list(_REPAIR_LIST_UNVERIFIED_REASONS))
+def test_repair_list_other_unverified_states_refuse_the_edit(repair_list_wave, damage):
+    # Case (h), further states that do not verify.
+    f = repair_list_wave
+    route = copy.deepcopy(f.route)
+    raw_spec = json.loads(f.spec_path.read_text())
+    # A spec of another wave, valid on its own, at this wave's spec path.
+    other_wave = "another-wave-2026-12-24"
+    other_indicator = f"reports/l4_wave_indicators/{other_wave}.json"
+    other_spec = f.ca.CandidateAuthoritySpec.from_mapping({
+        **raw_spec, "wave_id": other_wave, "indicator_artifact_ref": other_indicator,
+        "indicator_collection_command": raw_spec["indicator_collection_command"].replace(f.wave_id, other_wave),
+        "candidate_allowlist": [other_indicator if path == raw_spec["indicator_artifact_ref"] else path
+                                for path in raw_spec["candidate_allowlist"]],
+    })
+    if damage == "widened_spec":
+        raw_spec["candidate_allowlist"].append("src/outside.txt")
+        f.spec_path.write_text(json.dumps(raw_spec))
+    elif damage in ("spec_of_another_wave", "launch_bound_spec_of_another_wave"):
+        f.spec_path.write_text(json.dumps(other_spec.to_dict()))
+        if damage == "launch_bound_spec_of_another_wave":
+            route["candidate_authority"]["spec_identity"] = f.ca.authority_spec_identity(
+                f.repo, other_spec, authority_required=True)
+    elif damage == "spec_of_another_bus":
+        other = f.repo / ".agent_bus" / "meta" / "candidate_authority" / f.spec_path.name
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps(raw_spec))
+        route["candidate_authority"]["spec_path"] = str(other)
+    elif damage == "non_bool_requirement":
+        route["candidate_authority_required"] = "true"
+    elif damage == "requirement_disagrees":
+        route["candidate_authority_required"] = False
+    elif damage == "spec_not_json":
+        f.spec_path.write_text("{not json")
+    elif damage == "spec_empty_file":
+        f.spec_path.write_text("")
+    elif damage == "spec_empty_object":
+        f.spec_path.write_text("{}")
+    f.write_route(route)
+    if damage == "unloadable_route":
+        f.ec.routing_record_path(f.repo, f.bus).write_text("{not json")
+    before = f.tracked_state()
+    f.answer(_repair_list_edit(("src/listed.txt", "listed base", "listed changed")))
+    out = f.recover()
+    assert out["recovered"] is False, out
+    detail = out["log"][0]["detail"]
+    assert detail.startswith("edit refused before any change: the wave's candidate allowlist cannot be read ("), detail
+    assert all(fragment in detail for fragment in _REPAIR_LIST_UNVERIFIED_REASONS[damage]), detail
+    assert f.tracked_state() == before
+    assert f.helpers() == []
+
+
+def test_repair_list_binds_whatever_the_launch_requirement(repair_list_wave):
+    # Launch metadata binds the wave even when it marks authority optional.
+    f = repair_list_wave
+    route = copy.deepcopy(f.route)
+    route["candidate_authority_required"] = False
+    route["candidate_authority"]["required"] = False
+    route["candidate_authority"]["spec_identity"] = f.ca.authority_spec_identity(
+        f.repo, f.spec, authority_required=False)
+    f.write_route(route)
+    original = (f.repo / "src" / "outside.txt").read_bytes()
+    f.answer(_repair_list_edit(("src/outside.txt", "outside base", "outside changed")))
+    out = f.recover()
+    assert out["recovered"] is False, out
+    assert "'src/outside.txt'" in out["log"][0]["detail"]
+    assert (f.repo / "src" / "outside.txt").read_bytes() == original
+
+
+def test_repair_list_agent_instructions_state_the_list(repair_list_wave):
+    # Case (i).
+    f = repair_list_wave
+    f.answer({"action": "skip", "commands": [], "explanation": "nothing to repair"})
+    out = f.recover()
+    assert out["recovered"] is False, out
+    prompt = _repair_list_prompt(f, 0)
+    listed = "\n".join(["Candidate allowlist (launch-bound for this wave):",
+                        *[f"- {path}" for path in f.allowlist]])
+    assert listed in prompt
+    assert "the wave cannot commit a change outside it" in prompt
+    assert "a wildcard is refused" in prompt
+    # The delegate contract takes no path through the link, so the prompt says how to spell one.
+    assert "by its path under mu/ or reports/ and not through that link" in prompt
+
+
+# ---------------------------------------------------------------------------
+# REPAIRS STAY ON THE LIST: capping the agent's prompt never cuts the list
+# ---------------------------------------------------------------------------
+
+_REPAIR_LIST_SKIP = {"action": "skip", "commands": [], "explanation": "nothing to repair"}
+# The cut as recovery's existing truncation marks it.
+_RECOVERY_PROMPT_CUT = "\n\n[recovery prompt truncated to fit agent input limit; middle omitted]\n\n"
+# The fixed reason recovery records when it cannot state the list whole.
+_REPAIR_LIST_OVER_CAP_REASON = (
+    "escalated before the diagnosis: the wave's candidate allowlist section and the fixed "
+    "instructions of the recovery prompt do not fit the recovery agent's input limit, and "
+    "recovery never delivers a prompt with part of the list"
+)
+_RECOVERY_PROMPT_LAST_LINE = "Safety: no rm -rf, no git push, no git reset --hard. Max 30s per command."
+
+
+def _repair_list_generated_paths(count):
+    """``count`` paths that the launch authority accepts, 73 characters each, none on the fixture's list."""
+    return [f"mu/tests/tools/test_generated_{index:05d}_{'x' * 34}.py" for index in range(count)]
+
+
+def _bind_repair_list(f, paths):
+    """Launch-bind the wave to its list plus ``paths``, as launch does; return the whole list, sorted."""
+    spec = f.ca.CandidateAuthoritySpec.from_mapping(
+        {**f.spec.to_dict(), "candidate_allowlist": [*f.allowlist, *paths]})
+    f.ca.write_authority_spec(f.repo, spec, bus_dir=f.bus)
+    route = copy.deepcopy(f.route)
+    route["candidate_authority"]["spec_identity"] = f.ca.authority_spec_identity(
+        f.repo, spec, authority_required=True)
+    f.write_route(route)
+    return list(spec.candidate_allowlist)
+
+
+def _repair_list_section(allowlist):
+    """The list's heading and each of its path lines, in order, as the agent's prompt states them."""
+    return "\n".join(["Candidate allowlist (launch-bound for this wave):", *[f"- {path}" for path in allowlist]])
+
+
+def _plain_stdout(size):
+    """Stdout of exactly ``size`` characters that the prompt carries whole.
+
+    It has at most 50 lines of at most 2,000 characters, so neither stdout
+    limit of the prompt cuts it, and it holds no failure hint, embedded JSON
+    object or ratchet signal, so no other part of the prompt repeats it.
+    """
+    count = size // 2001 + 1
+    base, extra = divmod(size - (count - 1), count)
+    text = "\n".join("x" * (base + int(index < extra)) for index in range(count))
+    assert len(text) == size and count <= 50 and base >= 1, (size, count, base)
+    return text
+
+
+def _delivered_repair_list_prompt(f, monkeypatch, result, *, uncapped=False):
+    """Run one diagnosis of ``result`` and return the prompt the agent was given.
+
+    With ``uncapped`` the agent input limit is lifted for this run only, so the
+    agent gets the prompt as recovery builds it before any cap.
+    """
+    with monkeypatch.context() as scoped:
+        if uncapped:
+            scoped.setattr(rg_mod, "_RECOVERY_AGENT_PROMPT_MAX_CHARS", 10 ** 9)
+        f.answer(_REPAIR_LIST_SKIP)
+        out = f.recover(result)
+    assert out["recovered"] is False and len(f.agent.prompts) == 1, out
+    return _repair_list_prompt(f, 0)
+
+
+@pytest.mark.parametrize("overflow", [1, 80_000], ids=["just_over_the_cap", "far_over_the_cap"])
+def test_repair_list_capped_prompt_keeps_the_whole_list(repair_list_wave, monkeypatch, overflow):
+    # The capped prompt, case (a). The list is close to the cap, as in the
+    # supervisor's reproduction: 2,577 paths that the launch authority accepts.
+    # Diagnostics push the prompt over the cap, and capping trims only them, so
+    # the agent still gets every approved path, the list's rules and the
+    # response format. On the carried code the cut fell inside the list, and
+    # far over the cap inside the response format as well.
+    f = repair_list_wave
+    allowlist = _bind_repair_list(f, _repair_list_generated_paths(2577))
+    cap = rg_mod._RECOVERY_AGENT_PROMPT_MAX_CHARS  # ANTICHEAT_OK: the recovery agent's input limit
+    fitting = len(_delivered_repair_list_prompt(f, monkeypatch, f.failure(), uncapped=True))
+    # The list and the fixed instructions fit, with room for the cut's marker.
+    assert fitting + len(_RECOVERY_PROMPT_CUT) <= cap, fitting
+    result = f.failure(stdout=_plain_stdout(cap + overflow - fitting))
+    uncapped = _delivered_repair_list_prompt(f, monkeypatch, result, uncapped=True)
+    assert len(uncapped) == cap + overflow
+    prompt = _delivered_repair_list_prompt(f, monkeypatch, result)
+    assert len(prompt) <= cap
+    missing = [path for path in allowlist if f"\n- {path}\n" not in prompt]
+    assert not missing, f"{len(missing)} approved paths missing, such as {missing[:2]}"
+    for text in ("Respond with ONLY a JSON object", "delegate_implementer rules:",
+                 "the wave cannot commit a change outside it",
+                 "A plan naming any other file is refused as a whole before anything runs.",
+                 "a wildcard is refused"):
+        assert text in prompt, text
+    assert prompt.endswith(_RECOVERY_PROMPT_LAST_LINE)
+    # One cut, inside the diagnostics: the prompt is a start of the uncapped
+    # prompt that holds the whole header, the marker, and an end of it that
+    # holds everything from the instructions on, the list included.
+    assert prompt.count(_RECOVERY_PROMPT_CUT) == 1
+    kept_start, kept_end = prompt.split(_RECOVERY_PROMPT_CUT)
+    assert uncapped.startswith(kept_start) and uncapped.endswith(kept_end)
+    assert f"\nWave: {f.wave_id}\n" in kept_start
+    instructions = uncapped[uncapped.index("Do not run tools or shell commands yourself"):]
+    assert kept_end.endswith(instructions)
+    assert _repair_list_section(allowlist) in instructions
+
+
+@pytest.mark.parametrize("arrival", ["first_prompt", "after_a_refusal"])
+def test_repair_list_too_long_to_state_whole_escalates_before_the_prompt(repair_list_wave, arrival):
+    # The capped prompt, case (b): the list's section and the fixed
+    # instructions alone do not fit the cap, at once or once the previous
+    # iteration's refusal joins the section. Recovery fails closed: it
+    # escalates with a fixed reason, and no agent gets a prompt with part of
+    # the list. On the carried code the agent got the prompt cut in the list.
+    f = repair_list_wave
+    before = f.tracked_state()
+    prompt_file = f.repo / ".scratch" / "recovery_agent_test-prompt.txt"
+    prior_refusal = ""
+    if arrival == "first_prompt":
+        allowlist = _bind_repair_list(f, _repair_list_generated_paths(2700))
+        f.answer(_REPAIR_LIST_SKIP)
+        out = f.recover()
+    else:
+        allowlist = _bind_repair_list(f, _repair_list_generated_paths(2577))
+        # An edit of 300 files off the list: its refusal, which the next
+        # prompt would carry whole, is far longer than the room the list leaves.
+        offlist = [f"src/offlist_{index:04d}_{'q' * 40}.txt" for index in range(300)]
+        f.answer(_repair_list_edit(*[(path, "a", "b") for path in offlist]), _REPAIR_LIST_SKIP)
+        out = f.recover(max_iterations=2)
+        prior_refusal = out["log"][0]["detail"]
+        assert prior_refusal.startswith("edit refused before any change: it names files outside"), prior_refusal[:200]
+        assert all(repr(path) in prior_refusal for path in offlist)
+    expected = [("edit", prior_refusal)] if prior_refusal else []
+    expected.append(("escalate", _REPAIR_LIST_OVER_CAP_REASON))
+    iterations = len(expected)
+    logged = [(entry["action"], entry["detail"][:160]) for entry in out["log"]]
+    assert (out["recovered"], out["exhausted"], out["iterations"]) == (False, True, iterations), logged
+    assert [(entry["action"], entry["detail"]) for entry in out["log"]] == expected, logged
+    # No agent was started, and no prompt written, for the escalated iteration;
+    # the one prompt an agent got, before the refusal, states the whole list.
+    assert len(f.agent_runs()) == len(f.agent.prompts) == iterations - 1
+    if prior_refusal:
+        first_prompt = _repair_list_prompt(f, 0)
+        assert _repair_list_section(allowlist) in first_prompt
+        unchanged = prompt_file.read_text() == first_prompt
+        assert unchanged, "the escalated iteration wrote a prompt"
+    else:
+        assert not prompt_file.exists()
+    status, attempts = _repair_list_policy_records(f)
+    assert len(attempts) == iterations
+    assert attempts[-1] == (f"tier3_iter{iterations}_escalate", "escalated", _REPAIR_LIST_OVER_CAP_REASON)
+    assert (status["active"], status["recovered"], status["exhausted"]) == (False, False, True), status
+    assert (status["outcome"], status["state"], status["last_action"]) == (
+        "escalated", "tier3_escalated", "escalate"), status
+    assert f.tracked_state() == before
+    assert f.helpers() == []
+    # The prompt builder itself never returns such a prompt.
+    repair_list = rg_mod._RepairList("bound", frozenset(allowlist))  # ANTICHEAT_OK: the list as recovery read it
+    with pytest.raises(rg_mod._RecoveryPromptOverCap) as refused:  # ANTICHEAT_OK: the builder's refusal
+        rg_mod._build_diagnosis_prompt(  # ANTICHEAT_OK: the build-then-cap path
+            f.failure(), f.wave_id, iterations - 1, f.repo,
+            repair_list=repair_list, prior_refusal=prior_refusal)
+    assert str(refused.value) == _REPAIR_LIST_OVER_CAP_REASON
+
+
+@pytest.mark.parametrize("size", ["fixture_list", "list_at_the_cap"])
+def test_repair_list_prompt_within_the_cap_is_unchanged(repair_list_wave, monkeypatch, size):
+    # The capped prompt, case (c): a prompt within the cap, up to exactly the
+    # cap, reaches the agent exactly as recovery builds it.
+    f = repair_list_wave
+    result = f.failure()
+    if size == "list_at_the_cap":
+        _bind_repair_list(f, _repair_list_generated_paths(2577))
+        cap = rg_mod._RECOVERY_AGENT_PROMPT_MAX_CHARS  # ANTICHEAT_OK: the recovery agent's input limit
+        fitting = len(_delivered_repair_list_prompt(f, monkeypatch, result, uncapped=True))
+        result = f.failure(stdout=_plain_stdout(cap - fitting))
+    uncapped = _delivered_repair_list_prompt(f, monkeypatch, result, uncapped=True)
+    prompt = _delivered_repair_list_prompt(f, monkeypatch, result)
+    assert "Candidate allowlist (launch-bound for this wave):" in prompt
+    assert "[recovery prompt truncated" not in prompt
+    assert prompt == uncapped
+    if size == "list_at_the_cap":
+        assert len(prompt) == cap
+
+
+@pytest.mark.parametrize("room", ["whole", "budget_nine", "budget_zero", "no_room_for_the_marker", "over_alone"])
+def test_capped_listed_prompt_trims_only_its_diagnostics(room):
+    # The cap of a prompt that states a list, at its edges. Its start and its
+    # end are kept whole; its diagnostics are cut as the existing truncation
+    # cuts a prompt, a third of the kept budget from their start and the rest
+    # from their end; where not even the marker fits, nothing is returned.
+    cap = rg_mod._RECOVERY_AGENT_PROMPT_MAX_CHARS  # ANTICHEAT_OK: the recovery agent's input limit
+    cut = len(_RECOVERY_PROMPT_CUT)
+    start, diagnostics = "S" * 1000, "D" * 5000
+    end = "E" * {
+        "whole": cap - 1000 - 5000,
+        "budget_nine": cap - 1000 - cut - 9,
+        "budget_zero": cap - 1000 - cut,
+        "no_room_for_the_marker": cap - 1000 - cut + 1,
+        "over_alone": cap,
+    }[room]
+    expected = {
+        "whole": start + diagnostics + end,
+        "budget_nine": start + "D" * 3 + _RECOVERY_PROMPT_CUT + "D" * 6 + end,
+        "budget_zero": start + _RECOVERY_PROMPT_CUT + end,
+    }.get(room)
+    if expected is None:
+        with pytest.raises(rg_mod._RecoveryPromptOverCap, match=re.escape(_REPAIR_LIST_OVER_CAP_REASON)):  # ANTICHEAT_OK
+            rg_mod._cap_listed_recovery_prompt(start, diagnostics, end)  # ANTICHEAT_OK: the cap of a listed prompt
+        return
+    capped = rg_mod._cap_listed_recovery_prompt(start, diagnostics, end)  # ANTICHEAT_OK: the cap of a listed prompt
+    assert capped == expected
+    assert len(capped) == cap
+
+
+# The reason the anti-theater ratchet policy records on dev for an
+# allowlist-first repair, and the ratchet's allowlist as an agent names it,
+# through the repository's tools/ link.
+_REPAIR_LIST_POLICY_REASON = (
+    "anti-theater ratchet recovery policy blocks allowlist-first repair; "
+    "repair the behavioral test/proof quality or escalate for founder review"
+)
+_REPAIR_LIST_RATCHET_ALLOWLIST = "tools/checks/theater_allowlist.json"
+
+
+def _repair_list_policy_records(f):
+    """The terminal status, and the action, outcome and detail of each attempt record."""
+    recovery = f.repo / f.bus / "recovery"
+    status = json.loads((recovery / "recovery_status.json").read_text())
+    attempts = json.loads((recovery / "recovery_log.json").read_text())["attempts"]
+    return status, [(attempt["action"], attempt["outcome"], attempt["detail"]) for attempt in attempts]
+
+
+def _assert_repair_list_policy_terminal(f, out, requested, detail):
+    """The policy's terminal as on dev, with ``detail`` as the reason it records."""
+    assert (out["recovered"], out["exhausted"], out["iterations"]) == (False, True, 1), out
+    assert [(entry["action"], entry["requested_action"], entry["detail"]) for entry in out["log"]] == [
+        ("policy_blocked", requested, detail)]
+    status, attempts = _repair_list_policy_records(f)
+    assert attempts == [("tier3_iter1_policy_blocked", "blocked", detail)]
+    assert (status["active"], status["recovered"], status["exhausted"]) == (False, False, True), status
+    assert (status["outcome"], status["state"], status["last_action"]) == (
+        "policy_blocked", "tier3_policy_blocked", "policy_blocked"), status
+    # The terminal status keeps dev's excerpt of the reason it is given.
+    assert status["detail"] == rg_mod._excerpt(detail), status  # ANTICHEAT_OK: the status stores dev's excerpt of the recorded reason
+
+
+@pytest.mark.parametrize("repair", ["edit", "delegate"])
+def test_repair_list_policy_blocked_plan_names_each_offlist_file(repair_list_wave, repair):
+    # The anti-theater ratchet policy ends recovery before any dispatch. A plan
+    # it blocks is still checked against the list: the attempt record and the
+    # terminal status get a reason that names each file off the list first and
+    # then the policy's reason. No file is written and no helper process starts.
+    f = repair_list_wave
+    linked = f"'{_REPAIR_LIST_RATCHET_ALLOWLIST}' (the file 'mu/{_REPAIR_LIST_RATCHET_ALLOWLIST}')"
+    if repair == "edit":
+        requested = "edit"
+        plan = _repair_list_edit((_REPAIR_LIST_RATCHET_ALLOWLIST, "{", '{"entries": []'),
+                                 ("src/listed.txt", "listed base", "listed changed"),
+                                 ("src/outside.txt", "outside base", "outside changed"))
+        named = f"{linked}, 'src/outside.txt'"
+    else:
+        requested = "delegate_implementer"
+        plan = _repair_list_delegate("mu/tests/tools/test_listed.py", "mu/tests/tools/test_outside.py",
+                                     _REPAIR_LIST_RATCHET_ALLOWLIST)
+        named = f"'mu/tests/tools/test_outside.py', {linked}"
+    expected = (f"{requested} refused before any change: it names files outside the wave's candidate "
+                f"allowlist, which the wave cannot commit: {named}; and {_REPAIR_LIST_POLICY_REASON}")
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(plan)
+    out = f.recover(make_anti_theater_ratchet_result())
+    _assert_repair_list_policy_terminal(f, out, requested, expected)
+    status, _attempts = _repair_list_policy_records(f)
+    assert status["detail"].startswith(
+        f"{requested} refused before any change: it names files outside the wave's candidate allowlist"), status
+    assert attempted == [] and f.helpers() == [] and len(f.agent_runs()) == 1
+    assert f.tracked_state() == before
+    assert not (f.repo / "mu" / "tools" / "checks").exists()
+
+
+@pytest.mark.parametrize("case", [
+    "edit_on_list", "delegate_on_list", "shell", "edit_without_list", "delegate_without_list",
+    "edit_unreadable_list", "delegate_unreadable_list",
+])
+def test_repair_list_policy_blocked_plan_records_the_list_state(repair_list_wave, case):
+    # A plan whose files are all on the list, a shell action, which is not
+    # checked against the list, and any plan of a wave without a list record
+    # the policy's reason alone, as on dev. Where the list cannot be read, an
+    # edit or delegated plan says so first. Nothing runs in any case.
+    f = repair_list_wave
+    if case.endswith("without_list"):
+        f.write_route({key: value for key, value in f.route.items()
+                       if key not in ("candidate_authority", "candidate_authority_required")})
+    if case.endswith(("without_list", "unreadable_list")):
+        f.spec_path.unlink()
+    # The explanation alone triggers the policy; the files are those of the case.
+    explanation = "update the theater allowlist for the new method"
+    edit_listed = _repair_list_edit(("src/listed.txt", "listed base", "listed changed"), explanation=explanation)
+    delegate_listed = {**_repair_list_delegate("mu/tests/tools/test_listed.py"), "explanation": explanation}
+    plan = {
+        "edit_on_list": edit_listed,
+        "delegate_on_list": delegate_listed,
+        "shell": {"action": "shell", "commands": ["printf changed >> src/outside.txt"],
+                  "explanation": explanation},
+        "edit_without_list": _repair_list_edit(
+            ("src/outside.txt", "outside base", "outside changed"), explanation=explanation),
+        "delegate_without_list": {
+            **_repair_list_delegate("mu/tests/tools/test_outside.py"), "explanation": explanation},
+        "edit_unreadable_list": edit_listed,
+        "delegate_unreadable_list": delegate_listed,
+    }[case]
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(plan)
+    out = f.recover(make_anti_theater_ratchet_result())
+    detail = out["log"][0]["detail"]
+    if case.endswith("unreadable_list"):
+        assert detail.startswith(
+            f"{plan['action']} refused before any change: the wave's candidate allowlist cannot be read ("), detail
+        assert detail.endswith(f"); and {_REPAIR_LIST_POLICY_REASON}"), detail
+    else:
+        assert detail == _REPAIR_LIST_POLICY_REASON, detail
+    _assert_repair_list_policy_terminal(f, out, plan["action"], detail)
+    assert attempted == [] and f.helpers() == [] and len(f.agent_runs()) == 1
+    assert f.tracked_state() == before
+
+
+# ---------------------------------------------------------------------------
+# SAME LAUNCH: the list is read only from a routing record and a launch spec
+# that pass the post-reentry retry's comparison of wave and packet
+# ---------------------------------------------------------------------------
+
+_ANOTHER_LAUNCH_WAVE = "another-wave-2026-12-24"
+_ANOTHER_LAUNCH_PACKET = "reports/control_plane/another.md"
+_ANOTHER_LAUNCH_RECORDS = ["another_wave", "another_packet", "another_packet_in_candidates"]
+
+
+def _route_of_another_launch(route, record):
+    """Return a copy of ``route`` that names another wave or another packet than its spec.
+
+    The launch metadata and its paired identity are kept, so they and the spec
+    still fit the wave. Launch itself names the packet in the routing record's
+    candidates, which is the third form.
+    """
+    other = copy.deepcopy(route)
+    if record == "another_wave":
+        other["wave_name"] = _ANOTHER_LAUNCH_WAVE
+    elif record == "another_packet":
+        other["tracked_packet"] = _ANOTHER_LAUNCH_PACKET
+    else:
+        del other["tracked_packet"]
+        other["next_candidates"] = [
+            {"bounded": True, "candidate": other["wave_name"], "tracked_packet": _ANOTHER_LAUNCH_PACKET}]
+    return other
+
+
+@pytest.mark.parametrize("repair", ["edit", "delegate"])
+@pytest.mark.parametrize("record", _ANOTHER_LAUNCH_RECORDS)
+def test_repair_list_refuses_a_routing_record_of_another_launch(repair_list_wave, record, repair):
+    # Cases (j) and (k): only the routing record names another wave or another
+    # packet. The list cannot be read, so a repair of a listed file is refused
+    # before anything runs.
+    f = repair_list_wave
+    f.write_route(_route_of_another_launch(f.route, record))
+    if record == "another_wave":
+        reason = f"routing record names wave '{_ANOTHER_LAUNCH_WAVE}', not '{f.wave_id}'"
+    else:
+        reason = f"routing record names packet '{_ANOTHER_LAUNCH_PACKET}', not the spec's packet '{f.plan_path}'"
+    if repair == "edit":
+        listed = f.repo / "src" / "listed.txt"
+        plan = _repair_list_edit(("src/listed.txt", "listed base", "listed changed"))
+    else:
+        listed = f.repo / "mu" / "tests" / "tools" / "test_listed.py"
+        plan = _repair_list_delegate("mu/tests/tools/test_listed.py")
+    original = listed.read_bytes()
+    before = f.tracked_state()
+    attempted = f.forbid_helper_steps()
+    f.answer(plan)
+    out = f.recover()
+    assert out["recovered"] is False, out
+    detail = out["log"][0]["detail"]
+    assert detail.startswith(
+        f"{plan['action']} refused before any change: the wave's candidate allowlist cannot be read ("), detail
+    assert reason in detail, detail
+    assert listed.read_bytes() == original
+    assert attempted == [] and f.helpers() == [] and len(f.agent_runs()) == 1
+    assert f.tracked_state() == before
+    assert "the wave's launch-bound list cannot be read" in _repair_list_prompt(f, 0)
+
+
+@pytest.fixture
+def without_caller_git_selectors(monkeypatch):
+    """Drop the caller's repository selectors and pytest options.
+
+    Requested through usefixtures, it is set up before the test's own
+    fixtures, so their Git processes run without the selectors as well.
+    """
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("without_caller_git_selectors")
+@pytest.mark.parametrize("record", _ANOTHER_LAUNCH_RECORDS)
+def test_post_reentry_refuses_a_routing_record_of_another_launch(post_reentry_authority, record):
+    # Case (l): the post-reentry retry refuses the same records as on dev,
+    # before any receipt, checkpoint or index change.
+    f = post_reentry_authority
+    f.route_path.write_text(json.dumps(_route_of_another_launch(f.route, record)))
+    before_index = subprocess.check_output(["git", "write-tree"], cwd=f.repo)
+    recovery, result = f.recover()
+    assert (recovery["recovered"], recovery["action"], recovery["detail"]) == (
+        False, "candidate_authority_reentry_failed",
+        "cannot authorize post-reentry retry: candidate authority wave/packet does not match the recovery route",
+    ), recovery
+    assert "retry_record" not in result
+    assert not f.checkpoint.exists()
+    assert subprocess.check_output(["git", "write-tree"], cwd=f.repo) == before_index
+
+
+@pytest.mark.parametrize("record", ["packet_in_candidates", "wave_id_and_plan_path_keys"])
+def test_repair_list_reads_a_routing_record_of_the_same_launch(repair_list_wave, record):
+    # Case (m): a routing record of the same launch, in another form that the
+    # retry's comparison reads, binds the list as in the carried cases (d) and
+    # (e). Launch itself names the packet in the routing record's candidates.
+    f = repair_list_wave
+    route = copy.deepcopy(f.route)
+    del route["tracked_packet"]
+    if record == "packet_in_candidates":
+        route["next_candidates"] = [{"bounded": True, "candidate": f.wave_id, "tracked_packet": f.plan_path}]
+    else:
+        route["wave_id"] = route.pop("wave_name")
+        route["plan_path"] = f.plan_path
+    f.write_route(route)
+    f.answer(_repair_list_edit(("src/listed.txt", "listed base", "listed repaired")))
+    out = f.recover()
+    assert out["recovered"] is True, out
+    assert (f.repo / "src" / "listed.txt").read_text() == "listed repaired\n"
+    assert "Candidate allowlist (launch-bound for this wave):" in _repair_list_prompt(f, 0)
+
+
 class TestNeedsPhaseB_Tier3:
     """Item (2): needs_phase_b is Tier 3 recoverable, not Tier 4 terminal."""
 
