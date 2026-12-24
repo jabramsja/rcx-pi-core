@@ -31,6 +31,11 @@ _PROVIDER_ISOLATION_ENV_KEYS = (
     ),
 )
 _PROVIDER_ISOLATION_STATE_ATTR = "_rcx_provider_isolation_state"
+_GIT_ISOLATION_ENV_KEY = "GIT_CONFIG_PARAMETERS"
+# The form Git itself writes for ``git -c``: each key and value single-quoted,
+# entries separated by one space.
+_GIT_ISOLATION_CONFIG_ENTRIES = "'maintenance.auto'='false' 'gc.auto'='0'"
+_GIT_ISOLATION_STATE_ATTR = "_rcx_git_isolation_state"
 _PROVIDER_STUB_EXIT_CODE = 86
 _PROVIDER_STUB_MARKER = "RCX_TEST_PROVIDER_ISOLATION_CLI_BLOCKED"
 _WEBSOCKET_GUARD_MARKER = "RCX_TEST_PROVIDER_ISOLATION_WEBSOCKET_BLOCKED"
@@ -68,6 +73,14 @@ class _ProviderIsolationState:
     guard_dir: Path
     stub_dir: Path
     websocket_guard: Path
+    restored: bool = False
+
+
+@dataclass
+class GitIsolationState:
+    environment: MutableMapping[str, str]
+    was_present: bool
+    value_before: str
     restored: bool = False
 
 
@@ -157,20 +170,78 @@ def _restore_provider_isolation(state: _ProviderIsolationState) -> None:
     state.restored = True
 
 
+def install_git_isolation(
+    environment: MutableMapping[str, str] | None = None,
+) -> GitIsolationState:
+    """Disable Git's automatic maintenance and gc for inheriting processes.
+
+    Every ``git commit`` otherwise starts a detached ``git maintenance run
+    --auto`` that briefly holds ``.git/objects/maintenance.lock`` and can
+    repack, so an exact ``.git`` byte snapshot of a fixture repository would
+    pass or fail on timing alone. The disabling entries are appended to
+    ``GIT_CONFIG_PARAMETERS`` after any value it already holds, as ``git -c``
+    extends it. Git reads that variable after every configuration file and
+    after the ``GIT_CONFIG_COUNT`` pairs, and the last value read for a key
+    wins, so the two keys are disabled even where the inherited environment
+    enables them. Inherited entries keep their keys, values and order, so
+    entries for any other key still apply.
+
+    Only processes that receive the variable are covered. Git removes it, with
+    the ``GIT_CONFIG_COUNT`` pairs, from the ``receive-pack`` it starts for a
+    push to a local repository path, so such a push can still start
+    maintenance inside the receiving repository. Helpers that build their own
+    environment without ``GIT_`` variables drop it as well.
+
+    Public because the regression module applies this code to constructed
+    environments, and tests may not reach private names.
+    """
+    target = os.environ if environment is None else environment
+    was_present = _GIT_ISOLATION_ENV_KEY in target
+    value_before = target.get(_GIT_ISOLATION_ENV_KEY, "")
+    # Git rejects a leading separator as a bogus format, so an empty value
+    # takes the entries alone, exactly as Git's own -c handling does.
+    target[_GIT_ISOLATION_ENV_KEY] = (
+        f"{value_before} {_GIT_ISOLATION_CONFIG_ENTRIES}"
+        if value_before
+        else _GIT_ISOLATION_CONFIG_ENTRIES
+    )
+    return GitIsolationState(
+        environment=target,
+        was_present=was_present,
+        value_before=value_before,
+    )
+
+
+def restore_git_isolation(state: GitIsolationState) -> None:
+    """Restore the owning mapping's exact inherited Git configuration."""
+    if state.restored:
+        return
+    if state.was_present:
+        state.environment[_GIT_ISOLATION_ENV_KEY] = state.value_before
+    else:
+        state.environment.pop(_GIT_ISOLATION_ENV_KEY, None)
+    state.restored = True
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    """Guard provider processes before collection in controllers and workers."""
+    """Guard provider and Git processes before collection in controllers and workers."""
     if getattr(config, _PROVIDER_ISOLATION_STATE_ATTR, None) is None:
         setattr(
             config,
             _PROVIDER_ISOLATION_STATE_ATTR,
             _install_provider_isolation(),
         )
+    if getattr(config, _GIT_ISOLATION_STATE_ATTR, None) is None:
+        setattr(config, _GIT_ISOLATION_STATE_ATTR, install_git_isolation())
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_unconfigure(config):
     """Restore the owner exactly while retaining descendant guard files."""
+    git_state = getattr(config, _GIT_ISOLATION_STATE_ATTR, None)
+    if git_state is not None:
+        restore_git_isolation(git_state)
     state = getattr(config, _PROVIDER_ISOLATION_STATE_ATTR, None)
     if state is not None:
         _restore_provider_isolation(state)
