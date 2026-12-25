@@ -39,6 +39,36 @@ requires it and the SDK runner is available. Do not substitute `run_review.py`
 for dispatcher, Phase B, pre-commit supervisor, or commit executor in Codex
 sessions.
 
+### Pre-commit supervisor send-back bar
+
+When every validation gate passed, the pre-commit supervisor sends finished
+work back, to Phase B or to Phase A, only for a serious finding (severity high
+or critical) or for a finding of severity medium whose case the reviewer has
+shown to occur in this project (`occurs_here` true). Serious means harm in this
+project compared with dev without the package: work lost or damaged, bytes that
+nobody approved reaching dev, a gate, check or approval that passes without
+what it stands for, a landing or required check that needs work by hand, a
+package that does not do what its locked plan says, or a wrong or diverging Mu
+runtime result. It is critical when an ordinary run does it, and high when it
+comes through something this project has to expect, such as a crash, a kill, a
+time limit, a repeated step, a tool or network error, or waves at work at the
+same time. The founder decided this on 2026-12-25 at 04:42 UTC. The reviewer
+instructions (`meta_bridge_task.txt`) carry the full definitions. With every
+gate passed, `meta_bridge_supervisor.py` turns an answer `NEEDS_PHASE_B` or
+`NEEDS_PHASE_A` into `COMMIT_GO` when it has at least one finding, each finding
+is low, medium with `occurs_here` false and its `occurs_here_evidence`, or
+titled `Package changed_files differ from the staged files` while
+`changed_files` equal the staged files, and its `reasons_complete` is true; an
+answer that leaves out or garbles a field the bar needs keeps the reviewer's
+decision. The instructions keep that title for the claim that the two lists
+differ; the supervisor also refutes the claim under a few other titles that
+say only this, such as
+`Package changed_files contradict current staged diff`, but it never reads
+the claim out of other words of a finding, which can object to something
+else. A finding below the bar stays as the reviewer wrote it, in the
+supervisor's result and in its raw output on the wave's bus, for a follow-up
+list.
+
 ### Operator Orchestrator Mode vs Pipeline Roles
 
 The active main-session orchestrator is selected separately from the pipeline
