@@ -181,26 +181,84 @@ Recover: Diagnose → Apply bounded action → Audit → Validate → Audit → 
                          └────────────── (fail / max 3) ────────┘
 ```
 
+**Repairs stay on the wave's list**
+
+For a wave with a launch-bound candidate allowlist, recovery applies an `edit`
+or starts a `delegate_implementer` repair only when each file the repair would
+change or create is on that list.
+
+- Binding is decided only from the selected bus's routing record
+  (`candidate_authority_required` and `candidate_authority`) and the wave's
+  launch spec, by the same checks as the post-reentry retry. The running
+  executor checkout's landed authority reads the spec and verifies it against
+  the launch-bound identity; no receipt is prepared. Launch metadata binds the
+  wave whatever its `required` value.
+- The list is read only when the routing record and the spec pass the
+  comparison of wave and packet that the post-reentry retry makes; both use
+  the same comparison. The spec and the routing record must name the wave
+  that recovery runs for, and the routing record must name the spec's packet.
+  A routing record that names another wave or another packet makes the list
+  unreadable, even when the launch metadata, its paired identity and the spec
+  fit the wave.
+- Before those checks, each launch entry, the routing record and the spec, must
+  resolve or be missing. It is missing only when it has no directory entry and
+  the nearest path above it that exists is a directory. An entry that is
+  present but does not resolve, such as a dangling link at it or above it,
+  makes the list unreadable, never absent.
+- A plan that names any other file is refused as a whole before anything runs:
+  no file is written, no helper process starts, and the recorded reason names
+  each such file. Where recovery has another iteration, the agent's next prompt
+  carries that reason. A plan that is also refused for another reason gives
+  the list's reason first and then that reason: a delegated plan with a broken
+  delegate contract or with delegation turned off, and an `edit` or delegated
+  plan that the anti-theater ratchet policy blocks. The policy still ends
+  recovery with its `policy_blocked` outcome; the attempt record holds the
+  whole reason, and the terminal status keeps an excerpt of it, as for every
+  terminal.
+- A delegated plan names its files one by one. A wildcard entry is refused,
+  because it can match a file outside the list. A plan with both a wildcard
+  and another file off the list is refused with both reasons, naming each
+  wildcard entry and each such file.
+- A path through the repository's `tests/` or `tools/` link means the file
+  under `mu/`. The delegate contract does not accept that spelling, so a
+  delegated plan names each file by its path under `mu/` or `reports/`.
+- The recovery agent's prompt states the list and that the wave cannot commit a
+  change outside it.
+- A wave without a list (no launch metadata, a requirement that is absent or
+  exactly false, and no spec) is treated as before. Every other state that does
+  not verify, such as a missing, unreadable or widened spec, a spec without
+  launch metadata, a routing record that does not load, or one of another
+  launch, refuses the repair and says that the list cannot be read.
+- A `shell` action is not checked against the list; the commit step refuses
+  what it leaves behind. A refused `edit` for a bot finding ends in the same
+  no-durable-edits terminal as any other edit that applies nothing.
+
 **Structured `delegate_implementer` contract**
 
 - `action` must be `delegate_implementer`.
 - `commands` must be a singleton array containing exactly one object.
-- `files_in_scope` may resolve only to:
-  - `mu/tools/executors/recovery_gate.py`
-  - `mu/tools/executors/executor_common.py`
-- landing-surface-only files remain outside runtime delegation:
-  - `mu/tools/executors/executor_config.json`
-  - `mu/tests/tools/test_recovery_gate.py`
-  - `mu/tests/tools/test_phase_b_executor.py`
-  - `mu/docs/agents/PipelineRecovery.v0.md`
+- each `files_in_scope` entry is a relative path without `..`, unique once
+  normalized, and is one of:
+  - a `.py` file under `mu/tools/executors/`
+  - a `test_*.py` file directly under `mu/tests/tools/`
+  - a `.md` file under `reports/deferred/` or `reports/control_plane/`
+  - one of the patterns `mu/tools/executors/**/*.py`,
+    `mu/tests/tools/test_*.py`, `reports/deferred/**/*.md` and
+    `reports/control_plane/**/*.md`, or another wildcard pattern under
+    `reports/deferred/` or `reports/control_plane/` that ends in `.md`; a wave
+    with a launch-bound candidate allowlist takes no pattern (see above)
+- every other file stays outside runtime delegation, such as
+  `mu/tools/executors/executor_config.json` and this document
+- no entry may lie under `mu/host/`, `rcx_pi/`, `.git/`, `.agent_bus/`, a
+  `.agent_bus-` bus, `.claude/` or `archive/`
 - bootstrap / adapter / implementer surfaces remain ineligible:
   - `mu/tools/executors/phase_b_implementer.py`
   - `.agent_bus/bridge_config.json`
   - bridge adapter loading / selection / invocation bootstrap faults
 - `validation_spec` is a closed schema:
   - only `pytest_targeted`
-  - only targets from `mu/tests/tools/test_recovery_gate.py` and
-    `mu/tests/tools/test_phase_b_executor.py`
+  - only targets that are `test_*.py` files directly under
+    `mu/tests/tools/`, none repeated within one item
   - no raw `validation_commands`
   - no `args`
   - no unsupported validator ids or fields
@@ -510,7 +568,7 @@ The recovery gate hooks into the dispatch retry loop between `_is_terminal_execu
 
 1. **Bootstrap paradox** — Tier 3 diagnosis still stays outside the full bridge/meta-review loop. The hybrid branch may lazy-load `phase_b_implementer` only after payload validation and recovery-owned baseline capture, and it may not target bridge / adapter / implementer bootstrap surfaces.
 2. **Infinite loops** — 2-attempt bound per (wave, step, class). Never retry terminal policy outcomes.
-3. **Masking real bugs** — Recovery may modify source code only through bounded `edit` or the gated `delegate_implementer` branch. It may not skip validation or treat prompt text as proof of scope control.
+3. **Masking real bugs** — Recovery may modify source code only through bounded `edit` or the gated `delegate_implementer` branch, and for a wave with a launch-bound candidate allowlist only files on that list. It may not skip validation or treat prompt text as proof of scope control.
 4. **Accidental kills** — Never use `pkill -f`. Use `terminate_process_tree()` with specific PIDs.
 5. **Expensive Tier 3** — Cap at 2000 input tokens, 200 output. Not a code review task.
 6. **Recovering policy decisions** — `question_for_founder`, `supervisor_rejected`, etc. are the pipeline working correctly.
