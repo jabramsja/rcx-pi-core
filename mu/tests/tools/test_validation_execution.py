@@ -17,6 +17,9 @@ from mu.tools.executors import executor_common as common
 from mu.tools.executors import validation_execution as validation
 from tests.repo_root import REPO_ROOT
 from mu.tests.tools.test_executor_common import complete_process_observation, fixture_orphan_reaper
+from mu.tests.tools.test_executor_common import (
+    MOVEMENT_REASONS, WORKED_LOOKS, ControlledLook, stop_fixture_processes,
+)
 
 
 def _native(repo, caller, selectors, workers, *, extra_env=None, timeout=60, artifact_dir=None):
@@ -739,3 +742,196 @@ def test_actual_child_timeout_refuses_uncertain_release(tmp_path, fault):
         assert result["ownership_hold"] and not result["rcx_process_released"]
         assert result["rcx_process_release_evidence"] is None
     assert validation.common.observe_executor_processes is original_observer
+
+
+def recording_child(record: Path, then: str) -> list[str]:
+    """An actual validation child that first records its pid and owner markers."""
+    code = ("import json,os,sys,time; from pathlib import Path\n"
+            "record = Path(sys.argv[1]); pending = record.with_suffix('.tmp')\n"
+            "pending.write_text(json.dumps({'pid': os.getpid(), "
+            f"'owners': os.environ.get({common.EXECUTOR_PROCESS_OWNER_ENV!r}, '')}}))\n"
+            "pending.replace(record)\nprint('validation child result', flush=True)\n" + then)
+    return [sys.executable, "-B", "-c", code, str(record)]
+
+
+def validation_with_looks(tmp_path: Path, command: list[str], plan: list, *, timeout: int):
+    """Run an actual validation whose looks follow ``plan``, in order.
+
+    Each entry is a ControlledLook factory, or "real" for one real, coherent OS
+    snapshot per look; the last entry repeats. Return the result or the raised
+    HOLD, each look as (stand-in, owner, observation), and every nonzero signal
+    sent to a process or a process group during the run.
+    """
+    original = validation.common.observe_executor_processes
+    looks, signals = [], []
+    kill, killpg = os.kill, os.killpg
+
+    def record_kill(pid, signum):
+        if signum:
+            signals.append(("kill", pid, signum))
+        return kill(pid, signum)
+
+    def record_killpg(pgid, signum):
+        if signum:
+            signals.append(("killpg", pgid, signum))
+        return killpg(pgid, signum)
+
+    # Restore the injected looks before the enclosing real-observation fixture.
+    with complete_process_observation(validation.common), pytest.MonkeyPatch.context() as monkeypatch:
+        coherent = validation.common.observe_executor_processes
+
+        def observe(owner, *, cwd=None):
+            entry = plan[min(len(looks), len(plan) - 1)]
+            if entry == "real":
+                looks.append((None, owner, coherent(owner, cwd=cwd)))
+            else:
+                look = entry()
+                with look.active():
+                    looks.append((look, owner, original(owner, cwd=cwd)))
+            return looks[-1][2]
+
+        monkeypatch.delenv(common.NATIVE_STAGE_BUDGET_ENV, raising=False)
+        monkeypatch.setattr(validation.common, "observe_executor_processes", observe)
+        monkeypatch.setattr(os, "kill", record_kill)
+        monkeypatch.setattr(os, "killpg", record_killpg)
+        try:
+            outcome = validation.run_validation(tmp_path, command, timeout=timeout, profile="fixture",
+                                                key="meta_validation", log_dir=tmp_path / "logs")
+        except validation.common.ValidationBudgetError as exc:
+            outcome = exc
+    assert validation.common.observe_executor_processes is original
+    return outcome, looks, signals
+
+
+@pytest.mark.parametrize("movement,answer", WORKED_LOOKS)
+def test_validation_starts_after_a_look_that_worked_while_processes_moved(tmp_path, movement, answer):
+    """CASES (a): a look that works but sees processes move admits the start, and
+    the validation gives its own result. Dev held it unstarted instead."""
+    record, processes = tmp_path / "child.json", []
+    try:
+        result, looks, signals = validation_with_looks(
+            tmp_path, recording_child(record, "sys.exit(0)\n"),
+            [lambda: ControlledLook(processes, movement, answer=answer)], timeout=30)
+        alive = [proc.poll() for proc in processes]
+    finally:
+        stop_fixture_processes(processes)
+    assert [observation for *_, observation in looks] == [
+        (False, {}, {}, MOVEMENT_REASONS[movement], True)]
+    assert isinstance(result, dict), result
+    child = json.loads(record.read_text())
+    assert looks[0][1] in child["owners"].split(":")  # The look was made for this validation's marker.
+    assert result["passed"] is True and result["status"] == "passed" and result["exit_code"] == 0, result
+    assert result["stdout"] == "validation child result\n" and result["process_exit_code"] == 0
+    assert result["rcx_process_released"] is False  # Normal exit is still not release evidence.
+    assert json.loads(Path(result["receipt_path"]).read_text()) == result
+    assert signals == [] and alive == [None] * len(processes)
+
+
+def _unworked_looks():
+    reading = {"malformed": {"graph": "malformed process graph", "identities": "malformed process identities"},
+               "unreadable": dict.fromkeys(("graph", "identities"), "process observation unavailable or malformed"),
+               "duplicate": {"graph": "ambiguous process graph", "identities": "ambiguous process identities"}}
+    for query in ("graph", "identities"):
+        # A query cannot be started, ends with an error or takes longer than its limit.
+        for kind in ("start", "error", "timeout"):
+            yield pytest.param(dict(fault=(query, kind, 1)), "process observation unavailable or malformed",
+                               (query, 1), 0, id=f"{query}-{kind}")
+        # A row cannot be read, or a process number stands twice in the query.
+        for kind, reasons in reading.items():
+            yield pytest.param(dict(fault=(query, kind, 1)), reasons[query], ("identities", 1), 0,
+                               id=f"{query}-{kind}")
+    # Init or the observer is missing, alone and beside a changed parent.
+    for name in ("init", "observer"):
+        for movement in (None, "reparented-between-queries"):
+            yield pytest.param(dict(hidden=(name,), movement=movement), "partial or empty process observation",
+                               ("identities", 1), 0, id=f"{name}-missing-{movement or 'alone'}")
+    # The probe of a missing live row ends with an error that dev does not expect.
+    for answer in ("einval", "overflow"):
+        yield pytest.param(dict(movement="missing-from-first-query", answer=answer),
+                           "process observation gap absence is uncertain", ("identities", 1), 1,
+                           id=f"probe-{answer}")
+    # The first sample works and finds a live row missing; a second-sample query fails.
+    for query in ("graph", "identities"):
+        yield pytest.param(dict(movement="missing-from-first-query", fault=(query, "error", 2)),
+                           "process observation unavailable or malformed", (query, 2), 1,
+                           id=f"second-sample-{query}-error")
+
+
+@pytest.mark.parametrize("look_kwargs,reason,stop,probes", list(_unworked_looks()))
+def test_look_that_did_not_work_holds_the_validation_unstarted(tmp_path, look_kwargs, reason, stop, probes):
+    """CASES (b): a look that does not work ends the validation in dev's HOLD,
+    with dev's text and stop point, before anything is started."""
+    record, processes = tmp_path / "child.json", []
+    try:
+        hold, looks, signals = validation_with_looks(
+            tmp_path, recording_child(record, "sys.exit(0)\n"),
+            [lambda: ControlledLook(processes, **look_kwargs)], timeout=30)
+    finally:
+        stop_fixture_processes(processes)
+    assert isinstance(hold, validation.common.ValidationBudgetError), hold
+    assert str(hold) == f"HOLD: process observation unavailable before validation: {reason}"
+    [(look, _, observation)] = looks
+    assert observation == (False, {}, {}, reason, False)
+    assert look.queries[-1] == stop and look.probes == look.moved[:probes]
+    assert not record.exists() and not (tmp_path / "logs").exists() and signals == []
+
+
+@pytest.mark.parametrize("since", ["before-start", "after-start"])
+@pytest.mark.parametrize("movement,answer", WORKED_LOOKS)
+def test_validation_ended_while_processes_move_gets_no_release(tmp_path, movement, answer, since):
+    """CASES (c): ended at its limit while processes move, a validation gets no
+    release, whether the movement began before its start or after it, and only
+    the child it started itself receives the kill signal, as on dev."""
+    record, processes = tmp_path / "child.json", []
+    moving = lambda: ControlledLook(processes, movement, answer=answer)
+    quiet = lambda: ControlledLook(processes)
+    try:
+        result, looks, signals = validation_with_looks(
+            tmp_path, recording_child(record, "time.sleep(30)\n"),
+            [moving if since == "before-start" else quiet, moving], timeout=2)
+        alive = [proc.poll() for proc in processes]
+    finally:
+        stop_fixture_processes(processes)
+    assert isinstance(result, dict), result
+    child = json.loads(record.read_text())
+    reason = MOVEMENT_REASONS[movement]
+    start, end = [observation for *_, observation in looks]  # Before the start; the termination's own.
+    assert (start.complete, start.error, start.worked) == (
+        (False, reason, True) if since == "before-start" else (True, "", False)), start
+    assert end == (False, {}, {}, reason, True)
+    assert result["timed_out"] and result["status"] == "timeout" and result["exit_code"] == 124, result
+    assert "validation child result" in result["stdout"]
+    assert result["ownership_hold"] is True and result["rcx_process_released"] is False
+    assert result["rcx_process_release_evidence"] is None
+    assert "process ownership uncertain: HOLD" in result["diagnostic"]
+    assert signals == [("kill", child["pid"], signal.SIGKILL)] and alive == [None] * len(processes)
+
+
+@pytest.mark.parametrize("movement,answer", [*WORKED_LOOKS, (None, "lives")])
+def test_release_after_movement_ended_matches_a_start_without_movement(tmp_path, movement, answer):
+    """CASES (c): when the movement seen before the start is over by the time the
+    validation has to be ended, its own real looks are complete and it gets its
+    release, as a validation whose start saw no movement (the last parameter)
+    does: the look before the start does not count then."""
+    record, processes = tmp_path / "child.json", []
+    first = "real" if movement is None else (lambda: ControlledLook(processes, movement, answer=answer))
+    try:
+        result, looks, signals = validation_with_looks(
+            tmp_path, recording_child(record, "time.sleep(30)\n"), [first, "real"], timeout=2)
+        alive = [proc.poll() for proc in processes]
+    finally:
+        stop_fixture_processes(processes)
+    assert isinstance(result, dict), result
+    child = json.loads(record.read_text())
+    observations = [observation for *_, observation in looks]
+    assert (observations[0].complete, observations[0].error, observations[0].worked) == (
+        movement is None, MOVEMENT_REASONS.get(movement, ""), movement is not None), observations[0]
+    # Termination, the root signal and the release check each make a complete look.
+    assert len(observations) == 4 and all(item.complete for item in observations[1:]), observations
+    assert result["timed_out"] and result["status"] == "timeout" and result["exit_code"] == 124, result
+    assert result["rcx_process_released"] is True and result["ownership_hold"] is False, result
+    evidence = result["rcx_process_release_evidence"]
+    assert evidence["root_pid"] == child["pid"]
+    assert [member["pid"] for member in evidence["members"]] == [child["pid"]]
+    assert evidence["owner"] == looks[0][1] and evidence["owner"] in child["owners"].split(":")
+    assert set(signals) == {("kill", child["pid"], signal.SIGKILL)} and alive == [None] * len(processes)

@@ -268,7 +268,12 @@ def run_validation(
                                       ceiling=common.VALIDATION_CEILING_SECONDS, env=env)
     owner = uuid.uuid4().hex
     observation = common.observe_executor_processes(owner, cwd=repo_root)
-    if not observation.complete:
+    # Before the start the look only has to show that processes can be observed:
+    # its owner marker is new, so no process carries it, and nothing it returns
+    # is used later. Each later release or check of one, and each signal to a
+    # process other than the child this function starts, makes, and needs, a
+    # complete look of its own.
+    if not observation.complete and not observation.worked:
         raise common.ValidationBudgetError(f"HOLD: process observation unavailable before validation: {observation.error}")
     child_env = dict(os.environ if env is None else env)
     inherited = child_env.get(common.EXECUTOR_PROCESS_OWNER_ENV, "")

@@ -2107,6 +2107,8 @@ class ExecutorProcessObservation(NamedTuple):
     parents: dict[int, int]
     identities: dict[int, ExecutorProcessIdentity]
     error: str
+    # Set only on an incomplete observation that worked; see observe_executor_processes.
+    worked: bool = False
 
 
 def observe_executor_processes(
@@ -2122,9 +2124,16 @@ def observe_executor_processes(
     This is OS snapshot evidence for
     environment-inheriting executors, not containment of arbitrary programs
     that deliberately discard ownership or an atomic process-lifetime census.
+
+    An incomplete observation sets ``worked`` only when every query it made
+    ran, parsed and showed init and this observer, and every probe of a missing
+    row showed it exited or live (a refused probe shows a live process), so
+    that only processes moving while it ran left it incomplete: a parent
+    changed between the two queries, an identity changed between samples, or a
+    live process was still missing from a query after the last sample.
     """
-    def uncertain(reason: str) -> ExecutorProcessObservation:
-        return ExecutorProcessObservation(False, {}, {}, reason)
+    def uncertain(reason: str, *, worked: bool = False) -> ExecutorProcessObservation:
+        return ExecutorProcessObservation(False, {}, {}, reason, worked)
 
     if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
         return uncertain("invalid process owner")
@@ -2172,11 +2181,11 @@ def observe_executor_processes(
                 return uncertain("partial or empty process observation")
             for pid in parents.keys() & observed.keys():
                 if parents[pid] != observed[pid].ppid:
-                    return uncertain("process ancestry changed between observations")
+                    return uncertain("process ancestry changed between observations", worked=True)
             for pid, identity in observed.items():
                 previous = known_identities.get(pid)
                 if previous is not None and previous != identity:
-                    return uncertain("process identity changed during observation")
+                    return uncertain("process identity changed during observation", worked=True)
             known_identities.update(observed)
             known_pids.update(parents.keys() | observed.keys())
             unresolved = False
@@ -2195,7 +2204,7 @@ def observe_executor_processes(
                 unresolved = True
             if not unresolved:
                 return ExecutorProcessObservation(True, parents, observed, "")
-        return uncertain("live process missing from process observation")
+        return uncertain("live process missing from process observation", worked=True)
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, UnicodeError):
         return uncertain("process observation unavailable or malformed")
 
