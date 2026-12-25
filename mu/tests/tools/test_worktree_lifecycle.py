@@ -110,11 +110,14 @@ def disable_automatic_maintenance(git, repository):
     own, so the shared test setting does not reach its Git processes. Without
     these keys every commit, and every push into the bare repository, starts a
     detached ``git maintenance run --auto`` that can hold or repack ``.git``
-    while a test inspects it. Copies and linked worktrees read the same
-    configuration.
+    while a test inspects it. Before Git 2.45, receive-pack instead starts
+    ``git gc --auto --quiet`` after a push, whatever ``maintenance.auto``
+    says; ``receive.autogc`` false keeps receive-pack from starting either
+    child. Copies and linked worktrees read the same configuration.
     """
     git(repository, "config", "maintenance.auto", "false")
     git(repository, "config", "gc.auto", "0")
+    git(repository, "config", "receive.autogc", "false")
 
 
 def make_native_base(tmp_path, monkeypatch):
@@ -226,9 +229,12 @@ def test_native_fixture_commit_and_push_start_no_automatic_maintenance_or_gc(nat
         children = [e["argv"] for e in events if e["event"] == "child_start"]
         assert [argv for argv in children if argv[1:2] in (["maintenance"], ["gc"])] == [], children
     # The keys sit in the configuration the copies and the linked worktree read.
+    # Where receive-pack honours maintenance.auto, the child check above passes
+    # without receive.autogc, so only this check keeps that key in place there.
     for repository in (primary, lane, remote):
         assert git(repository, "config", "--local", "--get", "maintenance.auto") == b"false\n"
         assert git(repository, "config", "--local", "--get", "gc.auto") == b"0\n"
+        assert git(repository, "config", "--local", "--get", "receive.autogc") == b"false\n"
 
 
 def register_from_exited_owner(lane, env, *, status="stopped", result=None,
