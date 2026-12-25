@@ -6,10 +6,12 @@ Covers:
 3. Codex can emit NEEDS_PHASE_A / NEEDS_PHASE_B on failed validation
 4. Dry-run remains validation-only (no Codex routing)
 5. Template includes validation-failure routing section when gates fail
+6. Send-back bar on the reviewer's answer and its instructions
 """
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
 import os
@@ -436,55 +438,6 @@ class TestTemplateValidationFailureRouting:
         assert "- **[TASK-1]** **NEXT**" in prompt
         assert "Keep the authorization excerpt visible to the reviewer." in prompt
         assert "If that gate is PASS, start from the authorization excerpt above" in prompt
-
-    def test_reviewer_package_scope_false_positive_guard_requires_exact_staged_match(self, monkeypatch):
-        package = {
-            "changed_files": [
-                "TASKS.md",
-                "mu/tools/executors/phase_b_implementer.py",
-            ],
-        }
-        envelope = {
-            "decision": "NEEDS_PHASE_B",
-            "summary": "package changed_files contradict current staged diff",
-            "findings": [
-                {
-                    "severity": "critical",
-                    "title": "Package changed_files contradict current staged diff",
-                    "detail": "The package changed_files list claims a file that is not staged.",
-                }
-            ],
-        }
-
-        monkeypatch.setattr(
-            meta,
-            "git_output",
-            lambda _repo, _args, text=True: (
-                "TASKS.md\nmu/tools/executors/phase_b_implementer.py\n"
-            ),
-        )
-
-        assert meta._reviewer_package_scope_finding_is_mechanically_refuted(  # ANTICHEAT_OK: regression for reviewer false-positive guard
-            REPO_ROOT,
-            package,
-            envelope,
-        )
-
-        package["changed_files"].append("mu/tools/executors/phase_b_executor.py")
-        assert not meta._reviewer_package_scope_finding_is_mechanically_refuted(  # ANTICHEAT_OK: regression for reviewer false-positive guard
-            REPO_ROOT,
-            package,
-            envelope,
-        )
-
-        package["changed_files"].pop()
-        envelope["findings"][0]["title"] = "Runtime behavior changed"
-        envelope["findings"][0]["detail"] = "This is not a package scope drift claim."
-        assert not meta._reviewer_package_scope_finding_is_mechanically_refuted(  # ANTICHEAT_OK: regression for reviewer false-positive guard
-            REPO_ROOT,
-            package,
-            envelope,
-        )
 
     def test_tasks_authorization_context_ignores_prose_mentions_before_task_bullet(self, tmp_path):
         repo = tmp_path / "repo"
@@ -1214,6 +1167,908 @@ class TestRunMetaBridgeLiveRouting:
         mock_review.assert_not_called()
         assert resp.decision == "ERROR_VALIDATION_FAILED"
         assert "not exercised" in resp.summary
+
+
+# ---------------------------------------------------------------------------
+# Send-back bar (founder decision of 2026-12-25, 04:42 UTC): with every gate
+# passed, a reviewer answer can send the package back only through a finding
+# of severity high or critical, or of severity medium whose case occurs here.
+# ---------------------------------------------------------------------------
+
+_SEND_BACK_DECISIONS = ("NEEDS_PHASE_B", "NEEDS_PHASE_A")
+_STAGED_NAME_ARGS = ["diff", "--cached", "--name-only", "--no-renames", "-z"]
+_CALLER_SELECTORS_AND_PYTEST_ADDOPTS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "PYTEST_ADDOPTS",
+)
+_REFUTED_NOTE = {
+    "severity": "low",
+    "title": "Reviewer package-scope drift finding mechanically refuted",
+    "detail": (
+        "The current package changed_files set exactly matches "
+        "git diff --cached --name-only --no-renames -z, so a reviewer-only "
+        "changed_files/staged-diff contradiction is stale scratch "
+        "or search-path residue, not a live package blocker."
+    ),
+}
+# The title that the reviewer instructions keep for the claim that the
+# package's changed_files differ from the staged files, and the start of the
+# title they give the finding for a review that could not be finished.
+_SCOPE_DRIFT_TITLE = "Package changed_files differ from the staged files"
+_UNFINISHED_REVIEW_TITLE_START = "Review not finished"
+
+
+def _medium_not_here(**changes: Any) -> dict[str, Any]:
+    """Case (a): a medium finding whose case the reviewer did not find here."""
+    finding: dict[str, Any] = {
+        "severity": "medium",
+        "title": "Hard-linked tracked files are copied twice",
+        "detail": "The snapshot reads a hard-linked file once for each of its links.",
+        "occurs_here": False,
+        "occurs_here_evidence": (
+            "git ls-files -s with stat: 0 of 3235 tracked regular files have more than one link"
+        ),
+    }
+    for key in changes.pop("drop", ()):
+        del finding[key]
+    finding.update(changes)
+    return finding
+
+
+def _low_finding(**changes: Any) -> dict[str, Any]:
+    finding: dict[str, Any] = {
+        "severity": "low",
+        "title": "Docstring names the removed helper",
+        "detail": "The docstring of the bar still names the helper that it replaced.",
+    }
+    finding.update(changes)
+    return finding
+
+
+def _scope_drift_finding(severity: str = "critical", **changes: Any) -> dict[str, Any]:
+    """A finding of its own, with the title the instructions keep for it, that
+    says the package's changed_files differ from the staged files."""
+    finding: dict[str, Any] = {
+        "severity": severity,
+        "title": _SCOPE_DRIFT_TITLE,
+        "detail": "changed_files lists mu/tools/executors/phase_b_executor.py, which is not staged.",
+    }
+    finding.update(changes)
+    return finding
+
+
+def _contradict_staged_diff_finding(**changes: Any) -> dict[str, Any]:
+    """The claim under a title that reviewers have used for it: another title
+    that says only that the package's changed_files differ from the staged
+    files."""
+    finding: dict[str, Any] = {
+        "severity": "critical",
+        "title": "Package changed_files contradict current staged diff",
+        "detail": "The package changed_files list claims a file that is not staged.",
+    }
+    finding.update(changes)
+    return finding
+
+
+def _agreement_beside_receipt_objection() -> dict[str, Any]:
+    """A serious objection whose detail also says that the two lists agree."""
+    return {
+        "severity": "high",
+        "title": "Receipt check passes without its evidence",
+        "detail": (
+            "The package's changed_files match the staged files exactly "
+            "(git diff --cached --name-only), but the receipt check now accepts "
+            "a receipt whose staged digest it never compares."
+        ),
+        "occurs_here": True,
+        "occurs_here_evidence": "The staged receipt check no longer reads the digest.",
+    }
+
+
+def _agreement_beside_false_report_count() -> dict[str, Any]:
+    """A medium finding that occurs here, shaped like a real reviewer answer:
+    its detail says that the two lists agree and objects to a report."""
+    return {
+        "severity": "medium",
+        "title": "Report claims 16 staged files, but the staged diff has 14",
+        "detail": (
+            "git diff --cached --name-only lists 14 staged paths, matching the "
+            "package changed_files. The new report states that 16 files are staged."
+        ),
+        "occurs_here": True,
+        "occurs_here_evidence": "The staged report holds the count 16; the staged diff has 14 paths.",
+    }
+
+
+def _serious_finding(severity: str) -> dict[str, Any]:
+    return {
+        "severity": severity,
+        "title": "Receipt binds an index that the review never saw",
+        "detail": "An ordinary commit run writes the receipt after a second staging step.",
+        "occurs_here": False,
+        "occurs_here_evidence": "Serious severity decides; occurs_here only informs here.",
+    }
+
+
+def _unfinished_review_finding(
+    *,
+    title: str | None = None,
+    detail: str = "The command budget ran out before the receipt chain was checked.",
+) -> dict[str, Any]:
+    return {
+        "severity": "high",
+        "title": title or f"{_UNFINISHED_REVIEW_TITLE_START} within the command budget",
+        "detail": detail,
+    }
+
+
+def _bar_envelope(
+    decision: str,
+    findings: Any,
+    *,
+    drop: tuple[str, ...] = (),
+    **fields: Any,
+) -> dict[str, Any]:
+    envelope: dict[str, Any] = {
+        "decision": decision,
+        "summary": "The reviewer sends the package back.",
+        "findings": findings,
+        "reasons_complete": True,
+        "request_for_claude": "Re-enter and fix the findings.",
+    }
+    envelope.update(fields)
+    for key in drop:
+        del envelope[key]
+    return envelope
+
+
+class TestSendBackBar:
+    """run_meta_bridge() applies the send-back bar to the reviewer's answer.
+
+    Cases (a) to (l) of the locked plan, each through the public entry point
+    with mocked validation, review and staged-name readback.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _bar_environment(self, monkeypatch):
+        # The Git processes started here run without the caller's repository
+        # selectors and PYTEST_ADDOPTS; the shared Git maintenance settings
+        # (GIT_CONFIG_PARAMETERS from the root conftest) stay.
+        for name in _CALLER_SELECTORS_AND_PYTEST_ADDOPTS:
+            monkeypatch.delenv(name, raising=False)
+        with patch.object(meta, "ensure_not_agent_review_mode", return_value=None):
+            yield
+
+    @staticmethod
+    def _run(pkg_in_repo, envelope, *, gates_pass=True, staged=None, git_output=None):
+        pkg_path, isolated_paths = pkg_in_repo
+        package = json.loads(pkg_path.read_text(encoding="utf-8"))
+        if gates_pass:
+            results = _make_validation_results(["dirty_state", "TASKS.md auth", "L4 contract"], [])
+        else:
+            results = _make_validation_results(
+                ["TASKS.md auth", "L4 contract"],
+                [("dirty_state", "stale package")],
+            )
+        listing = package["changed_files"] if staged is None else staged
+
+        def staged_names(repo_root, args, *, text=True):
+            assert args == _STAGED_NAME_ARGS and text is False, (args, text)
+            return b"".join(path.encode("utf-8") + b"\0" for path in listing)
+
+        with patch.object(meta, "compute_repo_state", return_value=_FAKE_STATE), \
+             patch.object(meta, "run_validation_gates", return_value=(results, gates_pass)), \
+             patch.object(meta, "run_meta_review", return_value=copy.deepcopy(envelope)), \
+             patch.object(meta, "meta_bridge_paths", return_value=isolated_paths), \
+             patch.object(meta, "git_output", side_effect=git_output or staged_names):
+            return meta.run_meta_bridge(pkg_path, dry_run=False)
+
+    @staticmethod
+    def _assert_answer_unchanged(resp, envelope):
+        assert resp.decision == envelope["decision"]
+        assert resp.summary == envelope["summary"]
+        assert resp.findings == envelope.get("findings", [])
+        assert resp.request_for_claude == envelope["request_for_claude"]
+
+    @staticmethod
+    def _assert_bar_commit_go(resp, envelope, expected_findings):
+        assert resp.decision == "COMMIT_GO"
+        assert resp.status == "success"
+        assert resp.findings == expected_findings
+        assert resp.request_for_claude == "Proceed with the commit executor."
+        assert f"the reviewer's {envelope['decision']} answer has no finding" in resp.summary
+        assert "its reasons_complete is true" in resp.summary
+
+    # (a)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_a_medium_finding_that_does_not_occur_here_becomes_commit_go(self, pkg_in_repo, decision):
+        finding = _medium_not_here()
+        envelope = _bar_envelope(decision, [finding])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [finding])
+        assert "1 finding of severity medium whose case the reviewer did not find" in resp.summary
+        assert resp.summary.endswith("Reviewer's summary: " + json.dumps(envelope["summary"]))
+
+    # (b)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_b_low_finding_that_occurs_here_beside_medium_not_here_keeps_both(self, pkg_in_repo, decision):
+        low = _low_finding(occurs_here=True, occurs_here_evidence="The docstring is in the staged diff.")
+        medium = _medium_not_here()
+        envelope = _bar_envelope(decision, [low, medium])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [low, medium])
+        assert "1 finding of severity low; 1 finding of severity medium" in resp.summary
+
+    # (c)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize("severity", ["high", "critical"])
+    def test_c_serious_finding_beside_others_sends_back(self, pkg_in_repo, decision, severity):
+        envelope = _bar_envelope(
+            decision,
+            [_low_finding(), _serious_finding(severity), _medium_not_here()],
+        )
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    # (d)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_d_medium_finding_that_occurs_here_sends_back(self, pkg_in_repo, decision):
+        envelope = _bar_envelope(
+            decision,
+            [_medium_not_here(
+                occurs_here=True,
+                occurs_here_evidence="An ordinary Phase B run stages the indicator after the receipt.",
+            )],
+        )
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    # (e) a medium finding whose occurs_here fields the bar cannot read
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "finding",
+        [
+            pytest.param(_medium_not_here(drop=("occurs_here",)), id="occurs_here-missing"),
+            pytest.param(_medium_not_here(occurs_here="false"), id="occurs_here-word-false"),
+            pytest.param(_medium_not_here(occurs_here=0), id="occurs_here-number-0"),
+            pytest.param(_medium_not_here(occurs_here=None), id="occurs_here-null"),
+            pytest.param(_medium_not_here(drop=("occurs_here_evidence",)), id="false-evidence-missing"),
+            pytest.param(_medium_not_here(occurs_here_evidence=["git ls-files -s"]), id="false-evidence-not-text"),
+            pytest.param(_medium_not_here(occurs_here_evidence=""), id="false-evidence-empty"),
+            pytest.param(_medium_not_here(occurs_here_evidence=" \t\n "), id="false-evidence-white-space"),
+            pytest.param(
+                _medium_not_here(occurs_here=True, drop=("occurs_here_evidence",)),
+                id="true-evidence-missing",
+            ),
+            pytest.param(_medium_not_here(occurs_here=True, occurs_here_evidence=42), id="true-evidence-not-text"),
+            pytest.param(_medium_not_here(occurs_here=True, occurs_here_evidence=""), id="true-evidence-empty"),
+            pytest.param(_medium_not_here(occurs_here=True, occurs_here_evidence="   "), id="true-evidence-white-space"),
+        ],
+    )
+    def test_e_medium_finding_without_readable_occurs_here_sends_back(self, pkg_in_repo, decision, finding):
+        envelope = _bar_envelope(decision, [finding])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    # (e) an answer as in (a) whose reasons_complete is not the JSON value true
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"drop": ("reasons_complete",)}, id="reasons_complete-missing"),
+            pytest.param({"reasons_complete": False}, id="reasons_complete-false"),
+            pytest.param({"reasons_complete": "true"}, id="reasons_complete-word-true"),
+            pytest.param({"reasons_complete": 1}, id="reasons_complete-number-1"),
+            pytest.param({"reasons_complete": None}, id="reasons_complete-null"),
+            pytest.param(
+                {
+                    "reasons_complete": False,
+                    "summary": "The command budget ran out before the receipt chain was checked.",
+                },
+                id="budget-ran-out-in-summary-alone",
+            ),
+        ],
+    )
+    def test_e_reasons_complete_not_true_sends_back(self, pkg_in_repo, decision, fields):
+        envelope = _bar_envelope(decision, [_medium_not_here()], **copy.deepcopy(fields))
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    # (f)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "finding",
+        [
+            pytest.param(_medium_not_here(drop=("severity",)), id="severity-missing"),
+            pytest.param(_medium_not_here(severity="blocker"), id="severity-unknown-word"),
+            pytest.param(_medium_not_here(severity="Medium"), id="severity-not-lowercase"),
+            pytest.param(_low_finding(severity="LOW"), id="severity-low-uppercase"),
+            pytest.param(_medium_not_here(severity=""), id="severity-empty"),
+            pytest.param(_medium_not_here(severity=None), id="severity-null"),
+            pytest.param(_medium_not_here(severity=2), id="severity-number"),
+            pytest.param("medium: hard links are copied twice", id="finding-not-an-object"),
+        ],
+    )
+    def test_f_missing_or_unknown_severity_sends_back(self, pkg_in_repo, decision, finding):
+        envelope = _bar_envelope(decision, [finding])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    # (g)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"findings": []}, id="empty-list"),
+            pytest.param({"drop": ("findings",)}, id="findings-missing"),
+            pytest.param({"findings": None}, id="findings-null"),
+            pytest.param({"findings": _medium_not_here()}, id="findings-object-not-list"),
+            pytest.param(
+                {"findings": [], "summary": "package changed_files contradict current staged diff"},
+                id="summary-speaks-of-changed_files",
+            ),
+        ],
+    )
+    def test_g_answer_without_findings_sends_back(self, pkg_in_repo, decision, fields):
+        fields = copy.deepcopy(fields)
+        findings = fields.pop("findings", None)
+        envelope = _bar_envelope(decision, findings, **fields)
+
+        # The package's changed_files equal the staged files: a rule that read
+        # the summary would make the summary-only variant COMMIT_GO.
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    # (h)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "findings",
+        [
+            pytest.param([_medium_not_here()], id="finding-as-in-a"),
+            pytest.param([_scope_drift_finding()], id="refuted-finding-alone"),
+        ],
+    )
+    def test_h_failed_gate_keeps_the_reviewers_decision(self, pkg_in_repo, decision, findings):
+        envelope = _bar_envelope(decision, findings)
+
+        resp = self._run(pkg_in_repo, envelope, gates_pass=False)
+
+        self._assert_answer_unchanged(resp, envelope)
+        assert resp.status == "partial"
+        assert [failed["name"] for failed in resp.validations_failed] == ["dirty_state"]
+
+    # (i)
+    @pytest.mark.parametrize(
+        "decision",
+        [
+            "STOP_FOR_FOUNDER",
+            "STOP_FOR_TRIAGE_DISCUSSION",
+            "COMMIT_GO",
+            "COMMIT_GO_HOLD_PUSH",
+            "NO_ACTION",
+            "ERROR_VALIDATION_FAILED",
+        ],
+    )
+    def test_i_other_decisions_with_a_finding_as_in_a_are_unchanged(self, pkg_in_repo, decision):
+        envelope = _bar_envelope(decision, [_medium_not_here()])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+        assert resp.status == "success"
+
+    def test_i_error_validation_failed_with_a_failed_gate_is_unchanged(self, pkg_in_repo):
+        envelope = _bar_envelope("ERROR_VALIDATION_FAILED", [_medium_not_here()])
+
+        resp = self._run(pkg_in_repo, envelope, gates_pass=False)
+
+        self._assert_answer_unchanged(resp, envelope)
+        assert resp.status == "partial"
+
+    # (j)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_j_refuted_findings_alone_become_commit_go(self, pkg_in_repo, decision):
+        envelope = _bar_envelope(
+            decision,
+            [_scope_drift_finding("critical"), _scope_drift_finding("high")],
+        )
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [_REFUTED_NOTE, _REFUTED_NOTE])
+        assert (
+            "2 package-scope drift findings that Gate 1 plus the current staged-name "
+            "readback mechanically refuted"
+        ) in resp.summary
+        assert "Reviewer's summary" not in resp.summary
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"drop": ("reasons_complete",)}, id="reasons_complete-missing"),
+            pytest.param({"reasons_complete": False}, id="reasons_complete-false"),
+        ],
+    )
+    def test_j_refuted_findings_without_complete_reasons_send_back(self, pkg_in_repo, decision, fields):
+        envelope = _bar_envelope(decision, [_scope_drift_finding("critical")], **copy.deepcopy(fields))
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_j_refuted_critical_beside_medium_not_here_keeps_the_medium(self, pkg_in_repo, decision):
+        medium = _medium_not_here()
+        envelope = _bar_envelope(decision, [_scope_drift_finding("critical"), medium])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [_REFUTED_NOTE, medium])
+        assert "Reviewer's summary: " + json.dumps(envelope["summary"]) in resp.summary
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "unfinished",
+        [
+            pytest.param(_unfinished_review_finding(), id="names-the-receipt-chain"),
+            pytest.param(
+                _unfinished_review_finding(
+                    detail=(
+                        "The command budget ran out before the staged package's "
+                        "changed_files and the receipt chain were checked."
+                    ),
+                ),
+                id="also-names-changed_files",
+            ),
+            pytest.param(
+                _unfinished_review_finding(
+                    title="  review NOT finished: package changed_files against the staged diff",
+                ),
+                id="title-case-and-space",
+            ),
+        ],
+    )
+    def test_j_refuted_finding_beside_unfinished_review_sends_back(
+        self, pkg_in_repo, decision, unfinished
+    ):
+        envelope = _bar_envelope(decision, [_scope_drift_finding(), unfinished])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_j_scope_finding_is_not_refuted_when_package_and_staged_files_differ(
+        self, pkg_in_repo, decision
+    ):
+        envelope = _bar_envelope(decision, [_scope_drift_finding()])
+
+        resp = self._run(
+            pkg_in_repo,
+            envelope,
+            staged=["TASKS.md", "mu/tools/executors/phase_b_executor.py"],
+        )
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    def test_j_critical_finding_about_something_else_is_not_refuted(self, pkg_in_repo):
+        envelope = _bar_envelope(
+            "NEEDS_PHASE_B",
+            [{"severity": "critical", "title": "Runtime behavior changed", "detail": "Not a scope claim."}],
+        )
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    def test_j_failed_staged_readback_refutes_nothing(self, pkg_in_repo):
+        def failing_readback(repo_root, args, *, text=True):
+            raise meta.MetaBridgeError("git diff --cached failed: index.lock exists")
+
+        envelope = _bar_envelope("NEEDS_PHASE_B", [_scope_drift_finding()])
+
+        resp = self._run(pkg_in_repo, envelope, git_output=failing_readback)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    def test_j_staged_readback_lists_both_sides_of_a_rename_nul_delimited(self, pkg_in_repo, tmp_path):
+        repo = tmp_path / "staged-rename-repo"
+        repo.mkdir()
+        _run_git(repo, "init", "-q")
+        (repo / "old name.txt").write_text("kept\n", encoding="utf-8")
+        _run_git(repo, "add", "old name.txt")
+        _run_git(
+            repo,
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "commit.gpgsign=false",
+            "commit", "-q", "-m", "base",
+        )
+        new_name = "new\nname.txt"
+        _run_git(repo, "mv", "old name.txt", new_name)
+        real_git_output = meta.git_output
+
+        def readback_in_scratch_repo(repo_root, args, *, text=True):
+            assert args == _STAGED_NAME_ARGS
+            return real_git_output(repo, args, text=text)
+
+        pkg_path, _ = pkg_in_repo
+        package = json.loads(pkg_path.read_text(encoding="utf-8"))
+        envelope = _bar_envelope("NEEDS_PHASE_B", [_scope_drift_finding()])
+
+        package["changed_files"] = ["old name.txt", new_name]
+        pkg_path.write_text(json.dumps(package), encoding="utf-8")
+        both_sides = self._run(pkg_in_repo, envelope, git_output=readback_in_scratch_repo)
+
+        package["changed_files"] = [new_name]
+        pkg_path.write_text(json.dumps(package), encoding="utf-8")
+        new_side_only = self._run(pkg_in_repo, envelope, git_output=readback_in_scratch_repo)
+
+        self._assert_bar_commit_go(both_sides, envelope, [_REFUTED_NOTE])
+        self._assert_answer_unchanged(new_side_only, envelope)
+
+    # (j) the claim that changed_files differ from the staged files is refuted
+    # under the title that the instructions keep for it and under a few other
+    # titles that say only this, also titles that reviewers have used
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "finding",
+        [
+            pytest.param(_contradict_staged_diff_finding(), id="contradict-current-staged-diff"),
+            pytest.param(
+                _scope_drift_finding("high", title="Package changed_files contradicts the staged index"),
+                id="contradicts-the-staged-index",
+            ),
+            pytest.param(
+                _scope_drift_finding("high", title="Package `changed_files` does not match the staged diff"),
+                id="does-not-match-the-staged-diff",
+            ),
+            pytest.param(_scope_drift_finding(title="Package changed_files is stale"), id="is-stale"),
+            pytest.param(
+                _scope_drift_finding(title="Package changed_files is stale against staged diff"),
+                id="is-stale-against-staged-diff",
+            ),
+            pytest.param(
+                _scope_drift_finding(title="The package's changed files don't match the staged files."),
+                id="possessive-contraction-and-full-stop",
+            ),
+            pytest.param(
+                _scope_drift_finding(
+                    title="The package" + chr(0x2019) + "s changed_files differ from the staged files",
+                ),
+                id="typographic-apostrophe",
+            ),
+            pytest.param(
+                _scope_drift_finding(title="The staged diff contradicts the package changed_files"),
+                id="staged-list-first",
+            ),
+            pytest.param(
+                _scope_drift_finding(title="`changed_files` does not match the staged diff"),
+                id="field-name-alone",
+            ),
+        ],
+    )
+    def test_j_claim_under_another_title_of_the_same_form_is_refuted(
+        self, pkg_in_repo, decision, finding
+    ):
+        envelope = _bar_envelope(decision, [finding])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [_REFUTED_NOTE])
+        assert (
+            "1 package-scope drift finding that Gate 1 plus the current staged-name "
+            "readback mechanically refuted"
+        ) in resp.summary
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_j_every_word_of_the_title_form_is_read(self, pkg_in_repo, decision):
+        titles = [
+            "Package changed_files differs from the staged file list",
+            "Package changed_files do not match the staged paths",
+            "Package changed_files doesn't match the staged names",
+            "Package changed_files are stale relative to the current staged set",
+            "The package changed_files is stale against the staged wave",
+            "The staged files do not match the package changed_files",
+            "changed_files are stale",
+        ]
+        envelope = _bar_envelope(decision, [_scope_drift_finding(title=title) for title in titles])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [_REFUTED_NOTE] * len(titles))
+        assert (
+            f"{len(titles)} package-scope drift findings that Gate 1 plus the current "
+            "staged-name readback mechanically refuted"
+        ) in resp.summary
+
+    # (j) a finding whose whole title is not that claim is not refuted
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "finding",
+        [
+            pytest.param(_agreement_beside_receipt_objection(), id="agreement-beside-a-receipt-objection"),
+            pytest.param(_agreement_beside_false_report_count(), id="agreement-beside-a-false-report-count"),
+            pytest.param(dict(_REFUTED_NOTE, severity="high"), id="the-refutation-notes-own-words"),
+            pytest.param(
+                {
+                    "severity": "critical",
+                    "title": "Package changed_files include a path outside the locked plan's scope",
+                    "detail": (
+                        "changed_files and the staged files both list "
+                        "mu/host/python/rcx_pi/selfhost/eval_seed.py, which the plan's "
+                        "exact allowlist does not name."
+                    ),
+                },
+                id="plan-scope-claim",
+            ),
+            pytest.param(
+                _scope_drift_finding(title=_SCOPE_DRIFT_TITLE + ", and the receipt check is loosened"),
+                id="title-with-more-words",
+            ),
+            pytest.param(
+                _contradict_staged_diff_finding(
+                    title="Package changed_files contradict current staged diff, and the receipt is stale",
+                ),
+                id="contradict-current-staged-diff-with-more-words",
+            ),
+            pytest.param(
+                _scope_drift_finding(title="Package changed_files match the staged files"),
+                id="title-says-the-lists-agree",
+            ),
+            pytest.param(
+                _scope_drift_finding(
+                    title="Package changed_files do not match the live worktree",
+                    detail="git status lists an untracked file that changed_files does not name.",
+                ),
+                id="claim-about-the-work-tree",
+            ),
+            pytest.param(
+                _scope_drift_finding(
+                    title="Package changed_files contradict the staged packet's file list",
+                    detail="The staged packet's scope list omits TASKS.md, which changed_files names.",
+                ),
+                id="claim-about-a-staged-report",
+            ),
+            pytest.param(
+                _scope_drift_finding(
+                    title="Changed files differ from the staged files",
+                    detail="The work tree holds an unstaged edit of TASKS.md.",
+                ),
+                id="plain-words-changed-files-alone",
+            ),
+        ],
+    )
+    def test_j_finding_whose_title_is_not_that_claim_is_not_refuted(
+        self, pkg_in_repo, decision, finding
+    ):
+        envelope = _bar_envelope(decision, [finding])
+
+        # The package's changed_files equal the staged files, so the comparison
+        # refutes a claim that they differ; none of these findings is that claim.
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    @pytest.mark.parametrize(
+        "refuted",
+        [
+            pytest.param(_scope_drift_finding(), id="the-title-the-instructions-keep"),
+            pytest.param(_contradict_staged_diff_finding(), id="contradict-current-staged-diff"),
+        ],
+    )
+    def test_j_refuted_finding_beside_an_objection_that_confirms_the_lists_sends_back(
+        self, pkg_in_repo, decision, refuted
+    ):
+        envelope = _bar_envelope(
+            decision,
+            [refuted, _agreement_beside_receipt_objection()],
+        )
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_answer_unchanged(resp, envelope)
+
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_j_scope_title_is_read_without_regard_to_case_and_white_space(self, pkg_in_repo, decision):
+        finding = _scope_drift_finding("high", title="  package CHANGED_FILES differ\tfrom the  staged\nfiles ")
+        envelope = _bar_envelope(decision, [finding])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [_REFUTED_NOTE])
+
+    # (l)
+    @pytest.mark.parametrize("decision", _SEND_BACK_DECISIONS)
+    def test_l_low_finding_alone_without_new_fields_becomes_commit_go(self, pkg_in_repo, decision):
+        low = _low_finding()
+        envelope = _bar_envelope(decision, [low])
+
+        resp = self._run(pkg_in_repo, envelope)
+
+        self._assert_bar_commit_go(resp, envelope, [low])
+        assert "1 finding of severity low" in resp.summary
+        assert "Reviewer's summary: " + json.dumps(envelope["summary"]) in resp.summary
+
+
+# The SEVERITIES sentences of the locked plan, which the reviewer instructions
+# carry in these words (only line breaks and list marks are free).
+_SEVERITIES_TEXT = (
+    "Severity says how much harm the package does in this project, compared with dev "
+    "without it, and how the harm comes about here. Serious harm is one of these: work "
+    "is lost or damaged; bytes that nobody approved reach dev; a gate, a check or an "
+    "approval passes without what it stands for, or the package loosens one further than "
+    "its locked plan says; a landing or a required check that goes on by itself without "
+    "the package needs work by hand; the package does not do what its locked plan says, "
+    "in the runs that it is made for; the Mu runtime gives a wrong result, or its two "
+    "hosts give different ones. Critical: an ordinary run does serious harm. High: "
+    "serious harm comes about through something that this project has to expect: a "
+    "crash, a kill or a time limit in the middle of a step; a step that is run again; an "
+    "error answer of a tool or of the network; several waves at work at the same time, "
+    "each in its own lane. For the Mu runtime each input that a public entry point "
+    "accepts has to be expected. Medium: a wrong result without serious harm; or serious "
+    "harm that takes a state which neither the programs nor the people of this project "
+    "bring about: you had to build it yourself to show it, and found no run, file or "
+    "setting here that leads to it. Low: a wording, a note, a record or a report that is "
+    "wrong or incomplete, without serious harm coming from it; or a case in which the "
+    "package ends as dev ends without it, for example with a stop that asks for a "
+    "diagnosis. When more than one of these fits, the highest one counts. Rate the harm "
+    "as it would come about here, not the worst one that can be constructed. Do not raise "
+    "a severity in order to send a package back, and do not lower one in order to let it "
+    "pass."
+)
+
+_CONTROL_SURFACE_UNVERIFIED_OBLIGATION = (
+    "An obligation from this list that you could not verify within the budget stays a "
+    "finding of severity low: it is no reason to send the package back, and it does not "
+    "make the review an unfinished one."
+)
+
+
+def _prompt_prose(prompt: str) -> str:
+    """The prompt with its list marks removed and its line breaks made spaces."""
+    lines = [line.strip() for line in prompt.splitlines()]
+    return " ".join(line[2:] if line.startswith("- ") else line for line in lines if line)
+
+
+class TestSendBackBarInstructions:
+    """Case (k): the instructions as the reviewer gets them."""
+
+    @staticmethod
+    def _prompt(changed_files: list[str]) -> str:
+        package = {
+            "task_id": "[TEST]",
+            "wave_name": "test-wave",
+            "lane": "test-lane",
+            "changed_files": changed_files,
+        }
+        results = _make_validation_results(["dirty_state", "TASKS.md auth"], [])
+        return meta.build_meta_reviewer_prompt(package, results, REPO_ROOT)
+
+    @pytest.mark.parametrize(
+        "changed_files",
+        [
+            pytest.param(["README.md"], id="regular"),
+            pytest.param(["mu/tools/agents/meta_bridge_supervisor.py"], id="control-surface"),
+        ],
+    )
+    def test_k_prompt_states_bar_severities_fields_unfinished_review_and_budget(self, changed_files):
+        prose = _prompt_prose(self._prompt(changed_files))
+
+        assert _SEVERITIES_TEXT in prose
+        assert (
+            "When all validation gates passed, you can send the package back, with "
+            "`NEEDS_PHASE_B` or `NEEDS_PHASE_A`, for a finding that is serious (severity "
+            "`high` or `critical`), or for one of severity `medium` whose case you have "
+            "shown to happen in this project. A finding of severity `low` cannot send it "
+            "back, and neither can one of severity `medium` whose case you looked for and "
+            "did not find here."
+        ) in prose
+        assert "`occurs_here`: the JSON value `true` or `false`, not a string." in prose
+        assert "an untrue claim in the staged package counts as `true`." in prose
+        assert "shows what would happen, not that it happens here." in prose
+        assert (
+            "A case you could not settle is `false` as well, and the evidence says what stayed open."
+        ) in prose
+        assert "`occurs_here_evidence`: what you looked at and counted" in prose
+        assert "`false` counts only together with its evidence." in prose
+        assert (
+            "whether its findings name each of its reasons" in prose
+            and "`reasons_complete` (the JSON value `true` or `false`)" in prose
+        )
+        assert (
+            "a finding of severity `high` whose title starts with "
+            f"`{_UNFINISHED_REVIEW_TITLE_START}` and which names what stayed unchecked."
+        ) in prose
+        assert "Use no more than 8 shell commands" in prose
+        assert "you may use up to 4 more shell commands: no more than 13 shell commands in all." in prose
+
+    @pytest.mark.parametrize(
+        "changed_files",
+        [
+            pytest.param(["README.md"], id="regular"),
+            pytest.param(["mu/tools/agents/meta_bridge_supervisor.py"], id="control-surface"),
+        ],
+    )
+    def test_k_prompt_keeps_a_title_for_the_claim_that_the_file_lists_differ(self, changed_files):
+        prose = _prompt_prose(self._prompt(changed_files))
+
+        assert (
+            "If the two lists differ, say so in a finding of its own with exactly the title "
+            f"`{_SCOPE_DRIFT_TITLE}` and a detail that names each path that is in one list "
+            "and not in the other, and nothing else."
+        ) in prose
+        assert (
+            "The supervisor compares the two lists itself, and when they are equal it "
+            "replaces by a note a finding with that title, or with one of a few other "
+            "titles that say only this, such as `Package changed_files contradict current "
+            "staged diff` or `Package changed_files is stale`."
+        ) in prose
+        assert (
+            "Give every other objection, also one that mentions `changed_files` or the "
+            "staged files, a finding of its own with another title."
+        ) in prose
+        assert (
+            f"or has the title `{_SCOPE_DRIFT_TITLE}`, or one of the few other titles that "
+            "say only this, while the package's `changed_files` equal the staged files"
+        ) in prose
+
+    def test_k_unverified_obligation_rule_only_for_control_surface_packages(self):
+        regular = _prompt_prose(self._prompt(["README.md"]))
+        control = _prompt_prose(self._prompt(["mu/tools/agents/meta_bridge_supervisor.py"]))
+
+        assert "CONTROL-SURFACE REVIEW MODE" in control
+        assert _CONTROL_SURFACE_UNVERIFIED_OBLIGATION in control
+        assert "CONTROL-SURFACE REVIEW MODE" not in regular
+        assert "does not make the review an unfinished one" not in regular
+
+    def test_k_example_envelope_stays_valid_json_with_boolean_fields(self):
+        blocks = [
+            match.group(1)
+            for match in meta.META_ENVELOPE_RE.finditer(self._prompt(["README.md"]))
+        ]
+
+        assert len(blocks) == 1
+        example = json.loads(blocks[0])
+        assert "|" in example["decision"]
+        assert type(example["reasons_complete"]) is bool
+        assert type(example["findings"][0]["occurs_here"]) is bool
+        assert isinstance(example["findings"][0]["occurs_here_evidence"], str)
+
+    def test_k_echoed_instructions_do_not_shadow_the_final_answer(self):
+        final = {
+            "decision": "NEEDS_PHASE_B",
+            "summary": "One medium point that does not occur here.",
+            "findings": [_medium_not_here()],
+            "reasons_complete": True,
+            "request_for_claude": "Fix the point.",
+        }
+        transcript = (
+            self._prompt(["README.md"])
+            + "\nBEGIN_META_ENVELOPE\n"
+            + json.dumps(final, indent=2)
+            + "\nEND_META_ENVELOPE\n"
+        )
+
+        assert meta.parse_meta_envelope(transcript) == final
 
 
 def test_run_meta_review_recovers_authoritative_envelope_from_raw_output(pkg_in_repo):

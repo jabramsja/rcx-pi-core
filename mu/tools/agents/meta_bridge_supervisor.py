@@ -758,59 +758,208 @@ def parse_dirty_state(repo_root: Path) -> dict[str, set[str]]:
 
 
 def _current_staged_name_paths(repo_root: Path) -> set[str]:
-    output = git_output(repo_root, ["diff", "--cached", "--name-only"])
-    return {
-        line.strip().replace("\\", "/")
-        for line in str(output).splitlines()
-        if line.strip()
-    }
+    """Return every staged path, read NUL-delimited.
 
-
-def _is_package_scope_drift_text(text: str) -> bool:
-    lowered = text.lower()
-    return (
-        ("changed_files" in lowered or "changed files" in lowered)
-        and "package" in lowered
-        and (
-            "staged" in lowered
-            or "git status" in lowered
-            or "git diff" in lowered
-            or "scope" in lowered
+    A path that holds a newline or a space stays one path, and
+    ``--no-renames`` lists a staged rename as its deleted and its added path,
+    so both sides of the rename are in the set.
+    """
+    return set(
+        _git_list_paths_z(
+            repo_root,
+            ["diff", "--cached", "--name-only", "--no-renames", "-z"],
         )
     )
 
 
-def _reviewer_package_scope_finding_is_mechanically_refuted(
+# Send-back bar (founder decision of 2026-12-25, 04:42 UTC). When every
+# validation gate passed, a reviewer answer that sends the package back can do
+# so only through a finding of severity high or critical, or one of severity
+# medium whose case the reviewer has shown to occur in this project. The bar
+# decides only about a complete answer; anything it cannot read keeps the
+# reviewer's decision.
+SEND_BACK_DECISIONS = frozenset({
+    Decision.NEEDS_PHASE_A.value,
+    Decision.NEEDS_PHASE_B.value,
+})
+
+# The reviewer instructions ask for a finding of its own with exactly the title
+# "Package changed_files differ from the staged files" when the package's
+# changed_files differ from the staged files, and for every other objection
+# under another title. A claim that comparing the two lists can refute is a
+# finding whose whole title says that and nothing else: the package's
+# changed_files, a word of difference and the staged files, in either order, or
+# the package's changed_files called stale. That covers the title above and
+# titles that reviewers have used for the claim, such as
+# "Package changed_files contradict current staged diff" and
+# "Package changed_files is stale". The field's name may stand alone; the
+# plain words "changed files" count only after "package", since alone they can
+# mean the changed files of the work tree. The detail is not read: a finding
+# that mentions the file lists, or says that they agree, can object to
+# something else, and a title with more words can hold a second objection. A
+# title about the work tree or git status is no such claim either, since the
+# comparison reads only the staged names.
+_PACKAGE_LIST = (
+    r"(?:the )?(?:package(?:'s)? (?:changed_files|`changed_files`|changed files)"
+    r"|changed_files|`changed_files`)"
+)
+_STAGED_LIST = r"(?:the )?(?:current )?staged (?:files|file list|paths|names|diff|index|set|wave)"
+_DIFFER = (
+    r"(?:differs? from|contradicts?|(?:do|does) not match|(?:don't|doesn't) match"
+    r"|(?:is|are) stale (?:against|relative to))"
+)
+_PACKAGE_SCOPE_DRIFT_TITLE_RE = re.compile(
+    rf"{_PACKAGE_LIST} {_DIFFER} {_STAGED_LIST}"
+    rf"|{_STAGED_LIST} {_DIFFER} {_PACKAGE_LIST}"
+    rf"|{_PACKAGE_LIST} (?:is|are) stale"
+)
+
+_REFUTED_PACKAGE_SCOPE_NOTE = {
+    "severity": "low",
+    "title": "Reviewer package-scope drift finding mechanically refuted",
+    "detail": (
+        "The current package changed_files set exactly matches "
+        "git diff --cached --name-only --no-renames -z, so a reviewer-only "
+        "changed_files/staged-diff contradiction is stale scratch "
+        "or search-path residue, not a live package blocker."
+    ),
+}
+
+
+def _finding_claims_package_scope_drift(finding: Any) -> bool:
+    """True for a finding whose whole title says only that the package's
+    changed_files differ from the staged files (_PACKAGE_SCOPE_DRIFT_TITLE_RE).
+
+    The title is read without regard to case, with a typographic apostrophe
+    read as a plain one, each run of white space read as one space, white space
+    at either end dropped and one final full stop dropped. A title with a word
+    outside that form, also one that starts with such a claim, is no such claim.
+    """
+    if not isinstance(finding, dict):
+        return False
+    title = finding.get("title")
+    if not isinstance(title, str):
+        return False
+    normalized = " ".join(title.replace(chr(0x2019), "'").split()).casefold()
+    if normalized.endswith("."):
+        normalized = normalized[:-1]
+    return _PACKAGE_SCOPE_DRIFT_TITLE_RE.fullmatch(normalized) is not None
+
+
+def _package_changed_files_equal_staged(
+    repo_root: Path,
+    package: dict[str, Any],
+) -> bool:
+    """True when the package's changed_files are exactly the staged paths."""
+    raw_changed = package.get("changed_files")
+    if not isinstance(raw_changed, list) or not all(
+        isinstance(path, str) for path in raw_changed
+    ):
+        return False
+    try:
+        staged = _current_staged_name_paths(repo_root)
+    except MetaBridgeError:
+        # A readback that fails refutes nothing: the reviewer's decision stays.
+        return False
+    return set(raw_changed) == staged
+
+
+def _finding_is_below_send_back_bar(finding: Any) -> bool:
+    """True for a finding of severity low, or of severity medium whose case
+    the reviewer looked for and did not find here: occurs_here is exactly the
+    JSON value false and occurs_here_evidence is a text with more than white
+    space in it."""
+    if not isinstance(finding, dict):
+        return False
+    severity = finding.get("severity")
+    if severity == "low":
+        return True
+    if severity != "medium":
+        return False
+    evidence = finding.get("occurs_here_evidence")
+    return (
+        finding.get("occurs_here") is False
+        and isinstance(evidence, str)
+        and bool(evidence.strip())
+    )
+
+
+def _counted(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _send_back_bar_commit_go(
     repo_root: Path,
     package: dict[str, Any],
     envelope: dict[str, Any],
-) -> bool:
-    if envelope.get("decision") != Decision.NEEDS_PHASE_B.value:
-        return False
-    raw_changed = package.get("changed_files")
-    if not isinstance(raw_changed, list):
-        return False
-    package_paths = {
-        str(path).strip().replace("\\", "/")
-        for path in raw_changed
-        if str(path).strip()
-    }
-    if package_paths != _current_staged_name_paths(repo_root):
-        return False
+) -> tuple[str, list[Any]] | None:
+    """Apply the send-back bar to a reviewer answer whose gates all passed.
 
+    Returns the summary and the findings of the COMMIT_GO that replaces the
+    answer when the answer is NEEDS_PHASE_B or NEEDS_PHASE_A, has at least one
+    finding, every finding is refuted or below the bar, and reasons_complete
+    is the JSON value true. A refuted finding is replaced by the refutation
+    note; a finding below the bar stays as the reviewer wrote it. In every
+    other case returns None, and the reviewer's decision stays.
+    """
+    decision = envelope.get("decision")
+    if not isinstance(decision, str) or decision not in SEND_BACK_DECISIONS:
+        return None
+    if envelope.get("reasons_complete") is not True:
+        return None
     findings = envelope.get("findings")
-    if isinstance(findings, list) and findings:
-        for finding in findings:
-            if not isinstance(finding, dict):
-                return False
-            text = " ".join(
-                str(finding.get(key, ""))
-                for key in ("severity", "title", "detail")
-            )
-            if not _is_package_scope_drift_text(text):
-                return False
-        return True
-    return _is_package_scope_drift_text(str(envelope.get("summary", "")))
+    if not isinstance(findings, list) or not findings:
+        return None
+
+    kept: list[Any] = []
+    refuted = low = medium = 0
+    changed_files_equal_staged: bool | None = None
+    for finding in findings:
+        if _finding_claims_package_scope_drift(finding):
+            if changed_files_equal_staged is None:
+                changed_files_equal_staged = _package_changed_files_equal_staged(
+                    repo_root, package
+                )
+            if changed_files_equal_staged:
+                kept.append(dict(_REFUTED_PACKAGE_SCOPE_NOTE))
+                refuted += 1
+                continue
+        if not _finding_is_below_send_back_bar(finding):
+            return None
+        kept.append(finding)
+        if finding.get("severity") == "low":
+            low += 1
+        else:
+            medium += 1
+
+    reasons: list[str] = []
+    if refuted:
+        reasons.append(
+            _counted(refuted, "package-scope drift finding")
+            + " that Gate 1 plus the current staged-name readback mechanically refuted"
+        )
+    if low:
+        reasons.append(_counted(low, "finding") + " of severity low")
+    if medium:
+        reasons.append(
+            _counted(medium, "finding")
+            + " of severity medium whose case the reviewer did not find in this "
+            "project (occurs_here false, with its evidence)"
+        )
+    summary = (
+        f"Validation gates passed, and the reviewer's {decision} answer has no "
+        "finding that meets the send-back bar (severity high or critical, or "
+        "medium with a case shown to occur here): it has "
+        + "; ".join(reasons)
+        + ", and its reasons_complete is true. Proceeding with commit authorization."
+    )
+    if low or medium:
+        summary += (
+            " The findings below the bar stay as the reviewer wrote them. "
+            "Reviewer's summary: "
+            + json.dumps(envelope.get("summary"), ensure_ascii=False)
+        )
+    return summary, kept
 
 
 _TRACKER_MARKER_NAMES = [
@@ -2206,8 +2355,11 @@ def build_meta_reviewer_prompt(
             "you may ASSUME its existing behavior is correct unless the staged changes alter its contract. "
             "Verify the staged code is correct, not the entire authority chain from scratch.\n\n"
             "If you cannot verify an obligation within your command budget, emit a LOW finding "
-            "noting the unverified obligation, not a CRITICAL block. Only block on contradictions "
-            "you actually reproduce in the staged diff."
+            "noting the unverified obligation, not a CRITICAL block. An obligation from this "
+            "list that you could not verify within the budget stays a finding of severity low: "
+            "it is no reason to send the package back, and it does not make the review an "
+            "unfinished one. Its severity comes from this rule, not from the severity "
+            "definitions. Only block on contradictions you actually reproduce in the staged diff."
         )
 
     payload = {
@@ -3954,32 +4106,14 @@ def run_meta_bridge(
 
     # Enforce: commit-capable decisions are impossible when validations failed.
     decision = envelope.get("decision", Decision.ERROR_INTERNAL.value)
-    if (
-        all_passed
-        and _reviewer_package_scope_finding_is_mechanically_refuted(
-            repo_root,
-            package,
-            envelope,
-        )
-    ):
+    # Send-back bar: with every gate passed, a send-back that rests only on
+    # refuted findings and findings below the bar becomes COMMIT_GO.
+    bar_commit_go = (
+        _send_back_bar_commit_go(repo_root, package, envelope) if all_passed else None
+    )
+    if bar_commit_go is not None:
         decision = Decision.COMMIT_GO.value
-        envelope["summary"] = (
-            "Validation gates passed, and Gate 1 plus current staged-name "
-            "readback mechanically refuted the reviewer package-scope drift "
-            "finding. Proceeding with commit authorization."
-        )
-        envelope["findings"] = [
-            {
-                "severity": "low",
-                "title": "Reviewer package-scope drift finding mechanically refuted",
-                "detail": (
-                    "The current package changed_files set exactly matches "
-                    "git diff --cached --name-only, so a reviewer-only "
-                    "changed_files/staged-diff contradiction is stale scratch "
-                    "or search-path residue, not a live package blocker."
-                ),
-            }
-        ]
+        envelope["summary"], envelope["findings"] = bar_commit_go
         envelope["request_for_claude"] = "Proceed with the commit executor."
     if not all_passed and decision in COMMIT_CAPABLE_DECISIONS:
         decision = Decision.ERROR_VALIDATION_FAILED.value

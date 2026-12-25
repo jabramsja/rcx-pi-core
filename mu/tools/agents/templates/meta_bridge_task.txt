@@ -38,7 +38,7 @@ $control_surface_obligations
 ## Bounded Review Contract
 
 - Treat the package JSON and validation gate results as primary evidence. Re-run a passed gate only when you find a concrete contradiction.
-- When verifying `changed_files`, compare the package JSON above to `git diff --cached --name-status`. Do not inspect or cite other `.scratch/*package*.json` files as current package authority; they are stale scratch residue unless this prompt names them.
+- When verifying `changed_files`, compare the package JSON above to `git diff --cached --name-status`. Do not inspect or cite other `.scratch/*package*.json` files as current package authority; they are stale scratch residue unless this prompt names them. If the two lists differ, say so in a finding of its own with exactly the title `Package changed_files differ from the staged files` and a detail that names each path that is in one list and not in the other, and nothing else. The supervisor compares the two lists itself, and when they are equal it replaces by a note a finding with that title, or with one of a few other titles that say only this, such as `Package changed_files contradict current staged diff` or `Package changed_files is stale`. Give every other objection, also one that mentions `changed_files` or the staged files, a finding of its own with another title.
 - This invocation is the receipt-producing pre-commit supervisor. Do not call `verify_pre_commit_receipt.py` or `verify_pre_commit_receipt()` to judge existing receipts before deciding; missing or stale existing receipts are expected when the current staged content changed. A fresh receipt is written only after this review returns COMMIT_GO or COMMIT_GO_HOLD_PUSH.
 - `TASKS.md auth` already ran mechanically against NOW/NEXT. If that gate is PASS, start from the authorization excerpt above and only downgrade it if that excerpt itself contradicts the package.
 - Reading `FOUNDER_SESSION_BOOTSTRAP.md` remains REQUIRED for this review.
@@ -50,9 +50,11 @@ $control_surface_obligations
 - Keep the investigation bounded: prefer targeted `rg`, `git diff --cached -- <file>`, and short `sed` reads. Avoid broad repo sweeps or full-file dumps.
 - Do not use `set -e`/`pipefail` shell blocks that can abort on a clean zero-match probe. A non-match from `rg` is informative, not an execution failure.
 - Use no more than 8 shell commands unless a specific contradiction requires one extra focused command to resolve it.
+- To count real cases for `occurs_here` (see "What Sends Finished Work Back" below), you may use up to 4 more shell commands: no more than 13 shell commands in all.
 - As soon as you have enough evidence for a decision, emit exactly one final `BEGIN_META_ENVELOPE ... END_META_ENVELOPE` block on stdout and stop.
 - Do not repeat the template envelope or continue exploring after you can decide.
 - If you cannot close within that budget, fail closed with `NEEDS_PHASE_B`, `STOP_FOR_FOUNDER`, or `STOP_FOR_TRIAGE_DISCUSSION` and say what prevented closure.
+- A review that cannot be finished within its budget of commands is a reason to send the package back: say so in a finding of severity `high` whose title starts with `Review not finished` and which names what stayed unchecked. This severity comes from this rule, not from the severity definitions below.
 
 ## Your Task
 
@@ -103,6 +105,35 @@ Stop conditions (meta-bridge will reject commit):
 - Failed attestation or required validations
 - Repo state changed during review
 
+## Severity
+
+Severity says how much harm the package does in this project, compared with dev without it, and how the harm comes about here. Serious harm is one of these:
+- work is lost or damaged;
+- bytes that nobody approved reach dev;
+- a gate, a check or an approval passes without what it stands for, or the package loosens one further than its locked plan says;
+- a landing or a required check that goes on by itself without the package needs work by hand;
+- the package does not do what its locked plan says, in the runs that it is made for;
+- the Mu runtime gives a wrong result, or its two hosts give different ones.
+
+- Critical: an ordinary run does serious harm.
+- High: serious harm comes about through something that this project has to expect: a crash, a kill or a time limit in the middle of a step; a step that is run again; an error answer of a tool or of the network; several waves at work at the same time, each in its own lane. For the Mu runtime each input that a public entry point accepts has to be expected.
+- Medium: a wrong result without serious harm; or serious harm that takes a state which neither the programs nor the people of this project bring about: you had to build it yourself to show it, and found no run, file or setting here that leads to it.
+- Low: a wording, a note, a record or a report that is wrong or incomplete, without serious harm coming from it; or a case in which the package ends as dev ends without it, for example with a stop that asks for a diagnosis.
+
+When more than one of these fits, the highest one counts. Rate the harm as it would come about here, not the worst one that can be constructed. Do not raise a severity in order to send a package back, and do not lower one in order to let it pass.
+
+## What Sends Finished Work Back
+
+When all validation gates passed, you can send the package back, with `NEEDS_PHASE_B` or `NEEDS_PHASE_A`, for a finding that is serious (severity `high` or `critical`), or for one of severity `medium` whose case you have shown to happen in this project. A finding of severity `low` cannot send it back, and neither can one of severity `medium` whose case you looked for and did not find here. Whether a finding that may send the package back does so stays your judgment: you can also approve and leave it open.
+
+Each finding has two more fields. They decide for a finding of severity `medium`; for one of another severity they inform.
+- `occurs_here`: the JSON value `true` or `false`, not a string. `true` means that the case is there today or that an ordinary run of the project's pipeline or tools produces it; an untrue claim in the staged package counts as `true`. `false` means that you found nothing here that produces the input or state. A fault that you put in to show the case, such as an injected error, a stop at a chosen line or a made-up answer, shows what would happen, not that it happens here. A case you could not settle is `false` as well, and the evidence says what stayed open.
+- `occurs_here_evidence`: what you looked at and counted, for example a command and the count it gave, or a file. `false` counts only together with its evidence.
+
+Each reason to send the package back is a finding of its own, and so is each point that an approval leaves open: a point that stands in the summary or in `request_for_claude` alone is lost. An answer that sends the package back, `NEEDS_PHASE_B` or `NEEDS_PHASE_A`, therefore says in one more field, `reasons_complete` (the JSON value `true` or `false`), whether its findings name each of its reasons.
+
+The supervisor applies this bar to an answer `NEEDS_PHASE_B` or `NEEDS_PHASE_A` whose gates all passed. When the answer has at least one finding, each of its findings is below the bar (severity `low`, or severity `medium` with `occurs_here` `false` and its evidence) or has the title `Package changed_files differ from the staged files`, or one of the few other titles that say only this, while the package's `changed_files` equal the staged files, and its `reasons_complete` is `true`, the decision becomes `COMMIT_GO`, and the findings below the bar stay in its result as you wrote them. An answer that leaves out or garbles a field that the bar needs keeps your decision.
+
 ## Required Output
 
 Emit your decision in this JSON envelope:
@@ -115,12 +146,17 @@ BEGIN_META_ENVELOPE
     {
       "severity": "low|medium|high|critical",
       "title": "...",
-      "detail": "..."
+      "detail": "...",
+      "occurs_here": true,
+      "occurs_here_evidence": "..."
     }
   ],
+  "reasons_complete": false,
   "request_for_claude": "What Claude should do next"
 }
 END_META_ENVELOPE
+
+The values above are placeholders; set each one for your answer. `occurs_here` and `reasons_complete` are JSON booleans, `true` or `false` without quotes. Give `occurs_here` and `occurs_here_evidence` in every finding, and `reasons_complete` in every answer `NEEDS_PHASE_B` or `NEEDS_PHASE_A`.
 
 If Codex returns NEEDS_PHASE_A or NEEDS_PHASE_B, Claude must re-enter that
 phase as a red-team co-lead and continue the dialectic until convergence.
