@@ -186,6 +186,10 @@ Ordinary assertion failures keep their failure behavior and latest diagnostics.
 A supervisor `VALIDATION_BUDGET_HOLD` retains its structured error code, detail
 and validation evidence through commit rejection and all three Phase B
 supervisor boundaries (initial, post-reentry and commit-ready status refresh).
+The commit-ready status refresh runs only when the latest go's receipt no
+longer covers the present index (unreadable, without a staged hash or for
+another index); otherwise Phase B hands over with that receipt and the commit
+executor gives the packet its final status before its first review.
 Phase B preserves the existing checkpoint bytes even if HOLD notification
 fails. Caller CLIs exit nonzero and recovery classifies the result as terminal
 policy without admitting a corrective actor, review or commit. Ordinary

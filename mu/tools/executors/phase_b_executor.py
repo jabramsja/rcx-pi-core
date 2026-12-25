@@ -8531,6 +8531,37 @@ def _seal_private_attr_post_review(repo_root, previous, review, *, routing_recor
 COMMIT_READY_STATUS = "IMPLEMENTED - PIPELINE REPAIR PENDING COMMIT"
 
 
+def go_receipt_covers_index(repo_root: Path, receipt_path: Any, decision: Any) -> bool:
+    """Whether a pass's supervisor go still stands for the present index.
+
+    Coverage is read from the go's own receipt: the receipt records this go's
+    decision and a staged hash equal to the present index hash, computed as the
+    receipt check before the commit computes it (sha256 of the bytes of
+    `git diff --cached --binary`). Anything else is False, including a non-go
+    decision, an empty receipt path, an unreadable receipt, a receipt without a
+    staged hash and a failed Git read; the caller then refreshes the packet
+    status and reviews again.
+    """
+    if decision not in {"COMMIT_GO", "COMMIT_GO_HOLD_PUSH"}:
+        return False
+    if not isinstance(receipt_path, (str, os.PathLike)) or not str(receipt_path).strip():
+        return False
+    try:
+        receipt = json.loads((Path(repo_root) / receipt_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(receipt, dict) or receipt.get("decision") != decision:
+        return False
+    staged_sha = receipt.get("staged_sha")
+    if not isinstance(staged_sha, str) or not staged_sha:
+        return False
+    try:
+        staged = _git_binary_output(Path(repo_root), ["diff", "--cached", "--binary"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return staged is not None and staged_sha == _sha256_bytes(staged)
+
+
 def commit_ready_resume_authority(
     repo_root: Path, *, bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -15317,12 +15348,23 @@ def run_phase_b(
 
     # Step 8: Prepare commit handoff with explicit receipt path
     #
-    # COMMIT_GO means the package is implemented and must remain routable to
-    # commit_executor; dispatcher intentionally rejects COMPLETED packets.
-    # The status mutation is itself part of the commit-bound packet.  Stage it
-    # and rerun the supervisor before writing the handoff so the receipt's
-    # staged_sha authorizes the exact index commit_executor will receive.
-    if not plan_path.startswith("<"):
+    # ONE GO: a supervisor go stands for the index it reviewed.  When this
+    # pass's go receipt still covers the present index, hand over with that
+    # receipt: no further review runs and the index stays untouched, so the
+    # packet keeps the pre-supervisor status line it was reviewed with (it is
+    # not completed, so it stays routable to commit_executor, which gives it
+    # the final status before its first review).
+    #
+    # Otherwise (receipt unreadable, without a staged hash, or for another
+    # index) refresh the packet status as before.  COMMIT_GO means the package
+    # is implemented and must remain routable to commit_executor; dispatcher
+    # intentionally rejects COMPLETED packets.  The status mutation is itself
+    # part of the commit-bound packet.  Stage it and rerun the supervisor
+    # before writing the handoff so the receipt's staged_sha authorizes the
+    # exact index commit_executor will receive.
+    if not plan_path.startswith("<") and not go_receipt_covers_index(
+        repo_root, receipt_path, decision,
+    ):
         update_plan_packet_status(
             repo_root, plan_path, "IMPLEMENTED - PIPELINE REPAIR PENDING COMMIT",
         )
