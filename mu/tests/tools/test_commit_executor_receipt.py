@@ -2837,6 +2837,92 @@ class TestFinalReceiptAfterMechanicalGates:
         assert _inventory_git(case.repo, "rev-parse", "HEAD") == case.base
 
 
+_FINAL_STATUS_SELECTOR_ENV_KEYS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS")
+
+
+def _final_status_lane(tmp_path, monkeypatch, status):
+    """Commit-path repo for a Phase B handoff whose packet carries ``status``.
+
+    Git and pytest processes started here inherit no repository selector and
+    no pytest options from the caller; the shared Git maintenance settings
+    (GIT_CONFIG_PARAMETERS) stay.
+    """
+    for key in _FINAL_STATUS_SELECTOR_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    repo = _setup_repo(tmp_path)
+    wave_id = "phase-b-one-go-final-status-2026-12-24"
+    packet_path = f"reports/control_plane/{wave_id}.md"
+    packet_file = repo / packet_path
+    packet_file.parent.mkdir(parents=True, exist_ok=True)
+    packet_file.write_text(f"# Packet\n\nStatus: {status}\nWave ID: {wave_id}\n", encoding="utf-8")
+    handoff = _make_new_schema_handoff(
+        wave_id=wave_id,
+        files_to_stage=["file.py", packet_path],
+        tracked_packet=packet_path,
+        scope_items=[packet_path],
+    )
+    return SimpleNamespace(repo=repo, packet_path=packet_path, packet_file=packet_file,
+                           handoff=handoff, reviews=[])
+
+
+def _final_status_client(lane, *, receipt=True):
+    """meta_bridge_client stand-in keeping one JSON record per review.
+
+    With ``receipt`` each review writes the real supervisor receipt for the
+    index it reviewed; without it the review names a receipt that does not
+    exist, so the attempt stops at the receipt check before the commit.
+    """
+    def run_meta_bridge_package(package_path, *args, **kwargs):
+        staged = subprocess.run(["git", "diff", "--cached", "--binary"], cwd=lane.repo,
+                                check=True, capture_output=True).stdout
+        record = {
+            "staged_sha": hashlib.sha256(staged).hexdigest(),
+            "staged_packet": subprocess.run(
+                ["git", "cat-file", "blob", f":{lane.packet_path}"], cwd=lane.repo,
+                check=True, capture_output=True,
+            ).stdout.decode("utf-8"),
+            "receipt": ".scratch/missing_final_status_receipt.json",
+        }
+        if receipt:
+            written = meta_bridge_mod.write_pre_commit_receipt(
+                meta_bridge_mod.MetaBridgeResponse(
+                    status="success", decision="COMMIT_GO",
+                    summary="final status review", findings=[],
+                ),
+                Path(package_path), repo_root=lane.repo,
+            )
+            covered, detail = meta_bridge_mod.verify_pre_commit_receipt(lane.repo, receipt_path=written)
+            record.update(
+                receipt=str(written.relative_to(lane.repo)), covered=covered, detail=detail,
+                receipt_staged_sha=json.loads(written.read_bytes())["staged_sha"],
+            )
+        lane.reviews.append(json.loads(json.dumps(record)))
+        return SimpleNamespace(decision="COMMIT_GO", summary="final status review",
+                               receipt_path=record["receipt"])
+
+    return SimpleNamespace(run_meta_bridge_package=run_meta_bridge_package,
+                           MetaBridgeClientError=Exception)
+
+
+def _final_status_line(packet_text: str) -> str:
+    return next(line for line in packet_text.splitlines() if line.startswith("Status:"))
+
+
+def _final_status_committed_packet(lane, commit_sha: str) -> str:
+    return subprocess.run(
+        ["git", "cat-file", "blob", f"{commit_sha}^{{commit}}:{lane.packet_path}"],
+        cwd=lane.repo, check=True, capture_output=True,
+    ).stdout.decode("utf-8")
+
+
+def _final_status_post_commit_success():
+    return patch.object(
+        commit_mod,
+        "_run_post_commit_pipeline",
+        side_effect=lambda **kwargs: {**kwargs["result"], "status": "success"},
+    )
+
+
 # End-to-end controls here admit real Step 8b children. Two live ``ps`` queries can
 # disagree under machine churn, so admission observes one coherent real OS snapshot.
 @pytest.mark.usefixtures("coherent_native_validation")
@@ -4576,6 +4662,77 @@ class TestReceiptChainEndToEnd:
         assert result["status"] == "success", result
         assert "restore_commit_retry_state" not in result["steps_completed"]
         assert "commit_retry_state_restoration" not in result
+
+    def test_one_go_pre_supervisor_packet_gets_final_status_before_first_review(
+        self, tmp_path, monkeypatch,
+    ):
+        lane = _final_status_lane(tmp_path, monkeypatch, commit_mod.PHASE_B_PRE_SUPERVISOR_STATUS)
+        with patch.dict(sys.modules, {"meta_bridge_client": _final_status_client(lane)}), \
+             _final_status_post_commit_success():
+            result = commit_mod.run_commit_pipeline(lane.handoff, repo_root=lane.repo)
+
+        assert result["status"] == "success", result
+        final_line = f"Status: {commit_mod.COMMIT_RETRY_RESTORED_STATUS}"
+        first = lane.reviews[0]
+        assert _final_status_line(first["staged_packet"]) == final_line
+        # The first review's receipt covers the index that carries the final status.
+        assert first["covered"] is True, first["detail"]
+        assert first["receipt_staged_sha"] == first["staged_sha"]
+        completed = result["steps_completed"]
+        assert completed.index("restore_commit_retry_state") < completed.index("build_and_run_supervisor")
+        assert result["commit_retry_state_restoration"]["changed"] == [lane.packet_path]
+        assert len(lane.reviews) == 2
+        assert _final_status_line(lane.reviews[1]["staged_packet"]) == final_line
+        assert _final_status_line(_final_status_committed_packet(lane, result["commit_sha"])) == final_line
+
+    def test_one_go_pre_supervisor_packet_retry_ends_with_the_same_final_status(
+        self, tmp_path, monkeypatch,
+    ):
+        lane = _final_status_lane(tmp_path, monkeypatch, commit_mod.PHASE_B_PRE_SUPERVISOR_STATUS)
+        final_line = f"Status: {commit_mod.COMMIT_RETRY_RESTORED_STATUS}"
+        with patch.dict(sys.modules, {"meta_bridge_client": _final_status_client(lane, receipt=False)}):
+            first = commit_mod.run_commit_pipeline(lane.handoff, repo_root=lane.repo)
+
+        assert first["status"] == "error", first
+        assert first["step"] == "validate_receipt", first
+        assert "git_commit" not in first["steps_completed"]
+        assert _final_status_line(lane.reviews[0]["staged_packet"]) == final_line
+        assert "restore_commit_retry_state" in first["steps_completed"]
+        assert first["commit_retry_state_demotion"]["changed"] == [lane.packet_path]
+        assert (
+            _final_status_line(lane.packet_file.read_text(encoding="utf-8"))
+            == f"Status: {commit_mod.COMMIT_RETRY_PENDING_STATUS}"
+        )
+        retry_handoff = json.loads(
+            (lane.repo / ".agent_bus/executors/phase_b_handoff.json").read_text(encoding="utf-8")
+        )
+        with patch.dict(sys.modules, {"meta_bridge_client": _final_status_client(lane)}), \
+             _final_status_post_commit_success():
+            second = commit_mod.run_commit_pipeline(retry_handoff, repo_root=lane.repo)
+
+        assert second["status"] == "success", second
+        assert second["commit_retry_state_restoration"]["changed"] == [lane.packet_path]
+        retried = lane.reviews[1]
+        assert _final_status_line(retried["staged_packet"]) == final_line
+        assert retried["covered"] is True, retried["detail"]
+        assert _final_status_line(_final_status_committed_packet(lane, second["commit_sha"])) == final_line
+
+    @pytest.mark.parametrize("status", [
+        "Phase B (locked, implementing)",
+        "Phase B (pre-supervisor pending, bridge-converged) (2026-12-24)",
+    ])
+    def test_one_go_final_status_leaves_other_packet_statuses_as_on_dev(
+        self, tmp_path, monkeypatch, status,
+    ):
+        lane = _final_status_lane(tmp_path, monkeypatch, status)
+        with patch.dict(sys.modules, {"meta_bridge_client": _final_status_client(lane)}), \
+             _final_status_post_commit_success():
+            result = commit_mod.run_commit_pipeline(lane.handoff, repo_root=lane.repo)
+
+        assert "restore_commit_retry_state" not in result["steps_completed"], result
+        assert "commit_retry_state_restoration" not in result
+        assert lane.reviews, result
+        assert _final_status_line(lane.reviews[0]["staged_packet"]) == f"Status: {status}"
 
     def test_tracker_note_refresh_retries_self_cleared_index_lock_once(self, tmp_path):
         import subprocess

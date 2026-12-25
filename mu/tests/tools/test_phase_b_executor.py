@@ -9642,6 +9642,7 @@ def commit_ready_resume_lane(tmp_path, monkeypatch, request, real_pre_review_pac
     native_status = scenario in {"status-refresh", "post-reentry", "restored-status-refresh"}
     post_reentry = scenario == "post-reentry"
     restored = scenario.startswith("restored-")
+    one_go = scenario in {"one-go", "restored-one-go"}
     repo = tmp_path / "commit-ready"
     repo.mkdir()
     wave = "commit-ready-resume-fixture"
@@ -9688,7 +9689,15 @@ def commit_ready_resume_lane(tmp_path, monkeypatch, request, real_pre_review_pac
     )
     lane = SimpleNamespace(repo=repo, config=config, bus=bus, plan_path=config.tracked_packet,
                            test_path=test_path, indicator_path=indicator, reviews=[], gates=0,
-                           state_path=repo / bus / "executors/phase_b_state.json", receipts=[])
+                           state_path=repo / bus / "executors/phase_b_state.json", receipts=[],
+                           scenario=scenario, supervisions=0)
+    if not one_go:
+        # These scenarios produce the records of a wave stopped before ONE GO:
+        # the first go is not taken to cover the index, so the real producer
+        # refreshes the packet status and runs its second review as dev did.
+        # The public seam stays for the whole test, so producer runs inside
+        # the test body keep that path too.
+        monkeypatch.setattr(pb_mod, "go_receipt_covers_index", lambda *args, **kwargs: False)
     impl = _make_successful_impl_with_edits(test_path)
     if native_status:
         impl.build_implementation_prompt.side_effect = lambda content, **kwargs: content
@@ -9724,11 +9733,16 @@ def commit_ready_resume_lane(tmp_path, monkeypatch, request, real_pre_review_pac
                     parsed=dict(decision="COMMIT_GO", status="success", findings=[], summary="Fixture review"))
 
     def supervisor(repo_root, package_path, **kwargs):
+        lane.supervisions += 1
         if post_reentry:
             return dict(exit_code=0, receipt_path="", parsed=dict(
                 decision="NEEDS_PHASE_B", status="success", findings=[], summary="Latest native status refresh finding"))
         if not lane.receipts:
             lane.first_package = package_path.read_bytes()
+            if one_go:
+                lane.reviewed_index = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=repo)
+                lane.reviewed_packet = subprocess.check_output(
+                    ["git", "cat-file", "blob", f":{lane.plan_path}"], cwd=repo)
             return approve(repo_root, package_path, **kwargs)
         if restored and not native_status:
             lane.progress = pb_mod.commit_ready_resume_authority(repo, bus_dir=bus)
@@ -9767,7 +9781,9 @@ def commit_ready_resume_lane(tmp_path, monkeypatch, request, real_pre_review_pac
             # The old producer had no supplemental checkpoint. Let the real
             # terminal producer issue its original receipt shape in that case.
             (repo / bus / "meta/phase_b_commit_ready_checkpoint.json").unlink(missing_ok=True)
-        return subprocess.CompletedProcess(cmd, 1)
+        # A ONE GO handoff is a completed dispatch; the commit executor it
+        # would chain to is outside this fixture.
+        return subprocess.CompletedProcess(cmd, 0 if one_go else 1)
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(pb_mod, "emit_pipeline_agent_event", side_effect=emit_pipeline_agent_event))
@@ -9780,9 +9796,17 @@ def commit_ready_resume_lane(tmp_path, monkeypatch, request, real_pre_review_pac
         if scenario == "restored-checkpoint":
             with pytest.raises(PrivateReviewCrash, match="before final supervisor"):
                 launcher.run_wave_setup(repo, config, launch=True, runner=dispatched, bus_dir=bus)
+        elif one_go:
+            launcher.run_wave_setup(repo, config, launch=True, runner=dispatched, bus_dir=bus)
         else:
             with pytest.raises(launcher.LaunchWaveError, match="dispatcher launch failed"):
                 launcher.run_wave_setup(repo, config, launch=True, runner=dispatched, bus_dir=bus)
+    if one_go:
+        # The first go covered the index it reviewed: the producer handed over
+        # with that receipt and ran no second review.
+        assert lane.result["status"] == "commit_ready", lane.result
+        lane.approve, lane.impl = approve, impl
+        return lane
     if scenario in {"restored-success", "restored-checkpoint"}:
         if scenario == "restored-success":
             assert lane.result["status"] == "commit_ready", lane.result
@@ -10026,6 +10050,405 @@ def test_commit_ready_resume_validation_hold_preserves_claim_and_checkpoint(comm
     assert lane.state_path.read_bytes() == before_state
     assert (lane.repo / lane.plan_path).read_bytes() == pending_packet
     assert json.loads((meta / "phase_b_commit_ready_adoption.json").read_bytes())["state"] == "CLAIMED"
+
+
+# --------------------------------------------------------------------------- #
+# ONE GO: a supervisor go stands for the index it reviewed                     #
+# --------------------------------------------------------------------------- #
+
+# The executor's own predicate, kept before any test replaces it. The shared
+# commit-ready fixture replaces it for the scenarios that model a wave stopped
+# before ONE GO; regressions that resume such a wave under the present
+# executor put this one back.
+REAL_GO_RECEIPT_COVERS_INDEX = pb_mod.go_receipt_covers_index
+ONE_GO_PRE_SUPERVISOR_LINE = f"Status: {pb_mod.PHASE_B_PRE_SUPERVISOR_PENDING_STATUS}"
+ONE_GO_REFRESHED_LINE = f"Status: {pb_mod.COMMIT_READY_STATUS}"
+ONE_GO_SELECTOR_ENV_KEYS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS")
+
+
+@pytest.fixture
+def one_go_git_env(monkeypatch):
+    """Start the ONE GO regressions' processes without the caller's selectors.
+
+    Git and pytest processes started by these tests, directly or through the
+    executor, inherit no repository selector and no pytest options from the
+    caller. The shared Git maintenance settings (GIT_CONFIG_PARAMETERS) stay.
+    """
+    for key in ONE_GO_SELECTOR_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
+def _one_go_git(repo: Path, *args: str) -> bytes:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout
+
+
+def _one_go_names(raw: bytes) -> list[str]:
+    """Paths from NUL-delimited Git output read with ``--no-renames`` (both sides of a rename)."""
+    return [name.decode("utf-8") for name in raw.split(b"\0") if name]
+
+
+def _one_go_lane(tmp_path: Path, script: list[tuple[str, str | None]]) -> SimpleNamespace:
+    """Real Git lane for one MAINTENANCE packet reviewed by a scripted supervisor.
+
+    Each script entry is ``(decision, fault)``. A go writes the real
+    supervisor receipt for the index it reviewed; ``fault`` then sets what
+    Phase B finds next: ``"moved"`` stages another TASKS.md edit after the
+    review, ``"unreadable"`` replaces the receipt with bytes that are not
+    JSON and ``"no-staged-sha"`` removes its staged hash. Each supervisor call
+    is kept as one JSON record.
+    """
+    from meta_bridge_supervisor import MetaBridgeResponse, write_pre_commit_receipt
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".gitignore").write_text(".agent_bus/\n.agent_bus-*/\n", encoding="utf-8")
+    _one_go_git(repo, "add", "--", ".gitignore")
+    _one_go_git(repo, "commit", "-m", "chore: gitignore .agent_bus")
+    (repo / "reports" / "control_plane").mkdir(parents=True)
+    (repo / ".agent_bus").mkdir()
+    wave_id = "phase-b-one-go-fixture-2026-12-24"
+    plan_rel = f"reports/control_plane/{wave_id}.md"
+    (repo / plan_rel).write_text(
+        "# Plan\n"
+        f"Wave ID: {wave_id}\n"
+        "Phase-A-Lock: LOCKED\n"
+        "Status: ACTIVE\n"
+        "Task: [PIPELINE-RECOVERY]\n"
+        "Class: MAINTENANCE\n"
+        "\n"
+        "May stage exactly:\n"
+        "- `TASKS.md`\n"
+        f"- `{plan_rel}`\n",
+        encoding="utf-8",
+    )
+    (repo / "TASKS.md").write_text("## Tracker\n", encoding="utf-8")
+    lane = SimpleNamespace(repo=repo, plan_rel=plan_rel, calls=[], receipts=[],
+                           handoff_path=repo / ".agent_bus" / "executors" / "phase_b_handoff.json")
+
+    def supervisor(repo_root, package_path, **_kwargs):
+        assert Path(repo_root) == repo
+        assert len(lane.calls) < len(script), (
+            f"unscripted supervisor review {len(lane.calls) + 1} after {lane.calls!r}")
+        decision, fault = script[len(lane.calls)]
+        record = {
+            "decision": decision,
+            "staged_sha": hashlib.sha256(_one_go_git(repo, "diff", "--cached", "--binary")).hexdigest(),
+            "staged_packet": _one_go_git(repo, "cat-file", "blob", f":{plan_rel}").decode("utf-8"),
+            "unstaged": _one_go_names(_one_go_git(repo, "diff", "--no-renames", "--name-only", "-z")),
+            "receipt": "",
+        }
+        if decision in ("COMMIT_GO", "COMMIT_GO_HOLD_PUSH"):
+            receipt = write_pre_commit_receipt(
+                MetaBridgeResponse(status="success", decision=decision,
+                                   summary="ONE GO fixture review", findings=[]),
+                Path(package_path), repo_root=repo,
+            )
+            record["receipt"] = str(receipt.relative_to(repo))
+            lane.receipts.append(record["receipt"])
+            if fault == "unreadable":
+                receipt.write_bytes(b"{ not json")
+            elif fault == "no-staged-sha":
+                data = json.loads(receipt.read_bytes())
+                del data["staged_sha"]
+                receipt.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            elif fault == "moved":
+                with (repo / "TASKS.md").open("a", encoding="utf-8") as handle:
+                    handle.write("- staged after the review\n")
+                _one_go_git(repo, "add", "--", "TASKS.md")
+        lane.calls.append(json.loads(json.dumps(record)))
+        return {
+            "exit_code": 0,
+            "parsed": {"decision": decision, "summary": "ONE GO fixture review",
+                       "status": "success", "findings": []},
+            "receipt_path": record["receipt"],
+        }
+
+    routing = {**_VALID_ROUTING_RECORD, "task_id": "[PIPELINE-RECOVERY]", "wave_name": wave_id,
+               "wave_class": "MAINTENANCE", "target_gate_id": "G8"}
+
+    def run():
+        with patch.dict(sys.modules, {"phase_b_implementer": _make_mock_impl()}), \
+             patch.object(pb_mod, "load_routing_record", return_value=routing), \
+             patch.object(pb_mod, "run_sdk_agents", return_value={"exit_code": 0, "stdout": "", "stderr": ""}), \
+             patch.object(pb_mod, "run_bridge_review", return_value={
+                 "exit_code": 0, "stdout": "GO\n", "stderr": "", "decision": "GO", "job_id": "j1",
+             }), \
+             patch.object(pb_mod, "_should_collect_l4_indicator_artifact", return_value=False), \
+             patch.object(pb_mod, "_verify_phase_b_pre_supervisor_tracker_note", return_value=None), \
+             patch.object(pb_mod, "run_pre_commit_supervisor", side_effect=supervisor):
+            return pb_mod.run_phase_b(repo, plan_rel, max_bridge_rounds=5)
+
+    lane.run = run
+    return lane
+
+
+def _assert_one_go_handover(lane, result, reviewed):
+    """The handoff names ``reviewed``'s receipt and that receipt covers the index."""
+    from meta_bridge_supervisor import verify_pre_commit_receipt
+
+    assert result["status"] == "commit_ready", result
+    assert result["receipt_path"] == reviewed["receipt"]
+    assert result["pre_commit_decision"] == reviewed["decision"]
+    assert json.loads(lane.handoff_path.read_bytes())["pre_commit_receipt_path"] == reviewed["receipt"]
+    valid, detail = verify_pre_commit_receipt(lane.repo, receipt_path=lane.repo / reviewed["receipt"])
+    assert valid, detail
+    staged = _one_go_git(lane.repo, "diff", "--cached", "--binary")
+    assert hashlib.sha256(staged).hexdigest() == reviewed["staged_sha"]
+    staged_packet = _one_go_git(lane.repo, "cat-file", "blob", f":{lane.plan_rel}").decode("utf-8")
+    assert staged_packet == reviewed["staged_packet"]
+    assert _one_go_names(_one_go_git(lane.repo, "diff", "--no-renames", "--name-only", "-z")) == []
+    return staged_packet
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+def test_one_go_hands_over_the_go_receipt_for_the_unchanged_index(tmp_path):
+    lane = _one_go_lane(tmp_path, [("COMMIT_GO", None)])
+    result = lane.run()
+    assert [call["decision"] for call in lane.calls] == ["COMMIT_GO"]
+    reviewed = lane.calls[0]
+    assert reviewed["unstaged"] == []
+    staged_packet = _assert_one_go_handover(lane, result, reviewed)
+    # No status refresh: the packet keeps the line it was reviewed with.
+    assert ONE_GO_PRE_SUPERVISOR_LINE in staged_packet.splitlines()
+    assert (lane.repo / lane.plan_rel).read_text(encoding="utf-8") == staged_packet
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+def test_one_go_after_send_back_and_reentry_hands_over_the_second_receipt(tmp_path):
+    lane = _one_go_lane(tmp_path, [("NEEDS_PHASE_B", None), ("COMMIT_GO", None)])
+    result = lane.run()
+    assert [call["decision"] for call in lane.calls] == ["NEEDS_PHASE_B", "COMMIT_GO"]
+    second = lane.calls[1]
+    assert lane.receipts == [second["receipt"]]
+    staged_packet = _assert_one_go_handover(lane, result, second)
+    assert ONE_GO_PRE_SUPERVISOR_LINE in staged_packet.splitlines()
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+def test_one_go_hold_push_go_is_handed_over_with_that_decision(tmp_path):
+    lane = _one_go_lane(tmp_path, [("COMMIT_GO_HOLD_PUSH", None)])
+    result = lane.run()
+    assert [call["decision"] for call in lane.calls] == ["COMMIT_GO_HOLD_PUSH"]
+    reviewed = lane.calls[0]
+    staged_packet = _assert_one_go_handover(lane, result, reviewed)
+    assert result["pre_commit_decision"] == "COMMIT_GO_HOLD_PUSH"
+    assert json.loads((lane.repo / reviewed["receipt"]).read_bytes())["decision"] == "COMMIT_GO_HOLD_PUSH"
+    assert ONE_GO_PRE_SUPERVISOR_LINE in staged_packet.splitlines()
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+@pytest.mark.parametrize("fault", ["moved", "unreadable", "no-staged-sha"])
+@pytest.mark.parametrize("second", ["COMMIT_GO", "NEEDS_PHASE_B"])
+def test_one_go_uncovered_go_refreshes_status_and_reviews_again_as_on_dev(tmp_path, fault, second):
+    lane = _one_go_lane(tmp_path, [("COMMIT_GO", fault), (second, None)])
+    result = lane.run()
+    assert [call["decision"] for call in lane.calls] == ["COMMIT_GO", second]
+    first, refreshed = lane.calls
+    assert ONE_GO_PRE_SUPERVISOR_LINE in first["staged_packet"].splitlines()
+    assert ONE_GO_REFRESHED_LINE in refreshed["staged_packet"].splitlines()
+    assert refreshed["unstaged"] == []
+    if second == "COMMIT_GO":
+        staged_packet = _assert_one_go_handover(lane, result, refreshed)
+        assert lane.receipts[-1] == refreshed["receipt"] != first["receipt"]
+        assert ONE_GO_REFRESHED_LINE in staged_packet.splitlines()
+    else:
+        assert result["status"] == "needs_phase_b", result
+        assert result["step"] == "commit_ready_status_supervisor"
+        assert not lane.handoff_path.exists()
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+def test_go_receipt_covers_index_reads_coverage_from_the_go_receipt(tmp_path, monkeypatch):
+    from meta_bridge_supervisor import MetaBridgeResponse, write_pre_commit_receipt
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".gitignore").write_text(".agent_bus/\n.scratch/\n", encoding="utf-8")
+    (repo / "candidate.txt").write_text("reviewed bytes\n", encoding="utf-8")
+    _one_go_git(repo, "add", "--", ".gitignore", "candidate.txt")
+    package = repo / ".scratch" / "phase_b_supervisor_package.json"
+    package.parent.mkdir()
+    package.write_text("{}\n", encoding="utf-8")
+    receipt = write_pre_commit_receipt(
+        MetaBridgeResponse(status="success", decision="COMMIT_GO", summary="covered", findings=[]),
+        package, repo_root=repo,
+    )
+    rel = str(receipt.relative_to(repo))
+    covers = pb_mod.go_receipt_covers_index
+    assert covers(repo, rel, "COMMIT_GO") is True
+    assert covers(repo, receipt, "COMMIT_GO") is True
+    # Only this go's own receipt, and only for a go decision.
+    assert covers(repo, rel, "COMMIT_GO_HOLD_PUSH") is False
+    for decision in ("NEEDS_PHASE_B", "REQUEST_CHANGES", "ERROR_INTERNAL", "", None):
+        assert covers(repo, rel, decision) is False
+    for path in ("", "   ", None, ".agent_bus/meta/pre_commit_receipts/absent.json"):
+        assert covers(repo, path, "COMMIT_GO") is False
+    # Another index is not covered; the reviewed index is covered again.
+    (repo / "candidate.txt").write_text("bytes nobody reviewed\n", encoding="utf-8")
+    _one_go_git(repo, "add", "--", "candidate.txt")
+    assert covers(repo, rel, "COMMIT_GO") is False
+    (repo / "candidate.txt").write_text("reviewed bytes\n", encoding="utf-8")
+    _one_go_git(repo, "add", "--", "candidate.txt")
+    assert covers(repo, rel, "COMMIT_GO") is True
+    original = receipt.read_bytes()
+    data = json.loads(original)
+    unreadable_or_unbound = [
+        b"{ not json", b"\xff\xfe\x00", b"[]", b'"COMMIT_GO"',
+        json.dumps({key: value for key, value in data.items() if key != "staged_sha"}).encode(),
+        json.dumps({**data, "staged_sha": ""}).encode(),
+        json.dumps({**data, "staged_sha": 7}).encode(),
+        json.dumps({**data, "decision": "NEEDS_PHASE_B"}).encode(),
+    ]
+    for raw in unreadable_or_unbound:
+        receipt.write_bytes(raw)
+        assert covers(repo, rel, "COMMIT_GO") is False, raw
+    receipt.write_bytes(original)
+    assert covers(repo, rel, "COMMIT_GO") is True
+    # A failed Git read is not coverage.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    assert covers(outside, receipt, "COMMIT_GO") is False
+    with patch.object(pb_mod, "_git_binary_output", side_effect=OSError("git unavailable")):
+        assert covers(repo, rel, "COMMIT_GO") is False
+
+
+def test_commit_executor_final_status_names_the_phase_b_pre_supervisor_status():
+    assert commit_mod.PHASE_B_PRE_SUPERVISOR_STATUS == pb_mod.PHASE_B_PRE_SUPERVISOR_PENDING_STATUS
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+@pytest.mark.parametrize("commit_ready_resume_lane", ["one-go", "restored-one-go"], indirect=True)
+def test_one_go_after_private_attr_review_hands_over_the_first_receipt(commit_ready_resume_lane):
+    from meta_bridge_supervisor import compute_staged_sha, verify_pre_commit_receipt
+
+    lane = commit_ready_resume_lane
+    repo = lane.repo
+    assert len(lane.reviews) == 2 and "private-attr" in lane.reviews[-1]
+    assert lane.supervisions == 1 and len(lane.receipts) == 1
+    receipt = str(lane.receipts[0].relative_to(repo))
+    assert lane.result["receipt_path"] == receipt
+    assert lane.result["pre_commit_decision"] == "COMMIT_GO"
+    handoff = json.loads((repo / lane.bus / "executors/phase_b_handoff.json").read_bytes())
+    assert handoff["pre_commit_receipt_path"] == receipt
+    valid, detail = verify_pre_commit_receipt(repo, receipt_path=repo / receipt, bus_dir=lane.bus)
+    assert valid, detail
+    valid, detail = verify_pre_commit_receipt(repo, bus_dir=lane.bus)
+    assert valid, detail
+    assert json.loads(lane.receipts[0].read_bytes())["staged_sha"] == compute_staged_sha(repo)
+    assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=repo) == lane.reviewed_index
+    staged_packet = subprocess.check_output(["git", "cat-file", "blob", f":{lane.plan_path}"], cwd=repo)
+    assert staged_packet == lane.reviewed_packet == (repo / lane.plan_path).read_bytes()
+    assert ONE_GO_PRE_SUPERVISOR_LINE.encode() in staged_packet.splitlines()
+    if lane.scenario == "restored-one-go":
+        assert handoff["tracker_note_text"] == json.loads(lane.first_package)["tracker_note_text"]
+    assert not lane.state_path.exists()
+    assert not (repo / lane.bus / "meta/phase_b_commit_ready_checkpoint.json").exists()
+    events = (repo / lane.bus / "observability/pipeline_agent_events.jsonl").read_text()
+    assert "commit_ready_status_refresh" not in events
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+@pytest.mark.parametrize("commit_ready_resume_lane", ["future"], indirect=True)
+@pytest.mark.parametrize("claimed", [False, True])
+def test_one_go_wave_stopped_during_second_review_resumes_or_refuses_as_on_dev(
+    commit_ready_resume_lane, monkeypatch, claimed,
+):
+    from meta_bridge_supervisor import verify_pre_commit_receipt
+
+    lane = commit_ready_resume_lane
+    repo = lane.repo
+    meta = repo / lane.bus / "meta"
+    # The records of a wave stopped before ONE GO during its second review.
+    assert ONE_GO_REFRESHED_LINE in (repo / lane.plan_path).read_text().splitlines()
+    assert (meta / "phase_b_commit_ready_checkpoint.json").is_file()
+    assert lane.state_path.read_bytes() == lane.prepared
+    monkeypatch.setattr(pb_mod, "go_receipt_covers_index", REAL_GO_RECEIPT_COVERS_INDEX)
+    route = {**lane.route, "decision": "ROUTE_PHASE_B"}
+    if not claimed:
+        result = pb_mod.run_phase_b(repo, lane.plan_path, bus_dir=lane.bus, routing_record_override=route)
+        assert result["step"] == "commit_ready_resume", result
+        assert "launcher claim" in str(result["errors"])
+        assert lane.state_path.read_bytes() == lane.prepared
+        return
+    (meta / "launch_wave_dispatch_terminal.json").rename(meta / "launch_wave_dispatch_terminal.claimed.json")
+    edits = lane.impl.invoke_implementer.call_count
+    replay = AssertionError("completed implementation and review must not replay")
+    with patch.dict(sys.modules, {"phase_b_implementer": lane.impl}), \
+         patch.object(pb_mod, "run_sdk_agents", side_effect=replay), \
+         patch.object(pb_mod, "run_bridge_review", side_effect=replay), \
+         patch.object(pb_mod, "run_private_attr_gate", return_value={"passed": True}), \
+         patch.object(pb_mod, "_run_pytest_on_files", return_value={"passed": True, "exit_code": 0}), \
+         patch.object(pb_mod, "run_pre_commit_supervisor", side_effect=lane.approve) as supervisor:
+        result = pb_mod.run_phase_b(repo, lane.plan_path, bus_dir=lane.bus, routing_record_override=route)
+    assert result["status"] == "commit_ready", result
+    supervisor.assert_called_once()
+    assert lane.impl.invoke_implementer.call_count == edits
+    fresh = str(lane.receipts[-1].relative_to(repo))
+    assert result["receipt_path"] == fresh != str(lane.receipts[0].relative_to(repo))
+    handoff = json.loads((repo / lane.bus / "executors/phase_b_handoff.json").read_bytes())
+    assert handoff["pre_commit_receipt_path"] == fresh
+    valid, detail = verify_pre_commit_receipt(repo, receipt_path=repo / fresh, bus_dir=lane.bus)
+    assert valid, detail
+    assert ONE_GO_REFRESHED_LINE in (repo / lane.plan_path).read_text().splitlines()
+    assert not lane.state_path.exists()
+
+
+@pytest.mark.usefixtures("one_go_git_env")
+@pytest.mark.parametrize("commit_ready_resume_lane", ["status-refresh"], indirect=True)
+@pytest.mark.parametrize("outcome", ["resumed", "refused"])
+def test_one_go_wave_stopped_after_second_review_resumes_or_refuses_as_on_dev(
+    commit_ready_resume_lane, monkeypatch, outcome,
+):
+    from meta_bridge_supervisor import verify_pre_commit_receipt
+
+    lane = commit_ready_resume_lane
+    repo = lane.repo
+    # The records of a wave stopped before ONE GO after its second review
+    # sent the refreshed candidate back.
+    state = json.loads(lane.state_path.read_bytes())
+    assert lane.result["supervisor_step"] == "commit_ready_status_supervisor"
+    assert state["native_status_refresh_candidate"]["candidate"]["required"] is True
+    assert ONE_GO_REFRESHED_LINE in (repo / lane.plan_path).read_text().splitlines()
+    monkeypatch.setattr(pb_mod, "go_receipt_covers_index", REAL_GO_RECEIPT_COVERS_INDEX)
+    if outcome == "refused":
+        (repo / "f.py").write_text("# concurrent source mutation\n")
+    checkpoint = lane.state_path.read_bytes()
+    edits = lane.impl.invoke_implementer.call_count
+    old_receipts = {p: p.read_bytes() for p in (repo / lane.bus / "meta/pre_commit_receipts").glob("*.json")}
+    with patch.dict(sys.modules, {"phase_b_implementer": lane.impl}), \
+         patch.object(pb_mod, "run_sdk_agents", return_value={"exit_code": 0}) as sdk, \
+         patch.object(pb_mod, "run_bridge_review", side_effect=lane.bridge) as bridge, \
+         patch.object(pb_mod, "run_private_attr_gate", side_effect=lane.gate), \
+         patch.object(pb_mod, "_run_pytest_on_files", return_value={"passed": True, "exit_code": 0}) as gate, \
+         patch.object(pb_mod, "run_pre_commit_supervisor", side_effect=lane.approve) as supervisor:
+        result = pb_mod.run_phase_b(repo, lane.plan_path, bus_dir=lane.bus,
+                                    routing_record_override={**lane.route, "decision": "ROUTE_PHASE_B"})
+    sdk.assert_not_called()
+    assert all(p.read_bytes() == raw for p, raw in old_receipts.items())
+    if outcome == "refused":
+        assert result["status"] == "error", result
+        assert result["authority_error"] == "candidate_mismatch", result
+        assert lane.state_path.read_bytes() == checkpoint
+        assert lane.impl.invoke_implementer.call_count == edits
+        bridge.assert_not_called()
+        gate.assert_not_called()
+        supervisor.assert_not_called()
+        return
+    assert result["status"] == "commit_ready", result
+    assert lane.impl.invoke_implementer.call_count == edits + 1
+    assert bridge.call_count == 1 and gate.call_count == 1
+    # The post-reentry go covers the index it reviewed: no second review.
+    supervisor.assert_called_once()
+    fresh = str(lane.receipts[-1].relative_to(repo))
+    assert result["receipt_path"] == fresh
+    handoff = json.loads((repo / lane.bus / "executors/phase_b_handoff.json").read_bytes())
+    assert handoff["pre_commit_receipt_path"] == fresh
+    valid, detail = verify_pre_commit_receipt(repo, receipt_path=repo / fresh, bus_dir=lane.bus)
+    assert valid, detail
+    assert not lane.state_path.exists()
 
 
 @pytest.fixture

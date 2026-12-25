@@ -22131,8 +22131,10 @@ def _run_commit_pipeline_impl(
 
     # ── Step 5d: restore retry-demoted packet state before receipt ──────
     # Restore before the final supervisor package so the receipt binds the
-    # exact staged content. If Step 6 or early Step 7 fails afterward, the
-    # retry wrapper demotes again because restore_commit_retry_state is recorded.
+    # exact staged content. A packet still carrying Phase B's pre-supervisor
+    # status (handed over under its own go) gets the same final status here.
+    # If Step 6 or early Step 7 fails afterward, the retry wrapper demotes
+    # again because restore_commit_retry_state is recorded.
     try:
         restore_outcome = _restore_pending_handoff_state_for_commit_ready(
             repo_root,
@@ -22981,6 +22983,11 @@ def _run_commit_pipeline_impl(
 
 COMMIT_RETRY_PENDING_STATUS = "IMPLEMENTED - PIPELINE REPAIR PENDING COMMIT"
 COMMIT_RETRY_RESTORED_STATUS = "IMPLEMENTED / LOCAL EVIDENCE"
+# Phase B's pre-supervisor packet status (phase_b_executor's
+# PHASE_B_PRE_SUPERVISOR_PENDING_STATUS; this module does not import Phase B).
+# A Phase B handoff whose go receipt still covers the index keeps this line, so
+# Step 5d gives it the final status before the first review.
+PHASE_B_PRE_SUPERVISOR_STATUS = "Phase B (pre-supervisor pending, bridge-converged)"
 
 
 def _safe_tracked_control_packet_path(
@@ -23170,7 +23177,12 @@ def _restore_pending_handoff_state_for_commit_ready(
     repo_root: Path,
     handoff: dict[str, Any],
 ) -> dict[str, Any]:
-    """Restore retry-demoted packet/TASKS state for commit-ready staging."""
+    """Give the packet its final status and restore retry-demoted TASKS state.
+
+    A packet demoted to the pending-commit status by a failed attempt, or still
+    carrying Phase B's pre-supervisor status, gets the final commit-ready status
+    before the first review. Any other packet status is left as it is.
+    """
     tracked_packet = str(handoff.get("tracked_packet") or "").strip()
     wave_id = str(handoff.get("wave_id") or "").strip()
     outcome: dict[str, Any] = {"changed": [], "errors": []}
@@ -23184,7 +23196,8 @@ def _restore_pending_handoff_state_for_commit_ready(
         outcome["errors"].append(packet_error)
     elif packet_path is not None:
         status = read_control_plane_packet_status(repo_root, tracked_packet)
-        if _is_commit_retry_pending_state(status):
+        if (_is_commit_retry_pending_state(status)
+                or status == PHASE_B_PRE_SUPERVISOR_STATUS):
             restored_status = _commit_ready_state_from_pending_retry(str(status or ""))
             if _rewrite_packet_status_line(packet_path, restored_status):
                 _run(["git", "add", "--", tracked_packet], cwd=repo_root, timeout=30)
