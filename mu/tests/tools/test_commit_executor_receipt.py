@@ -10,6 +10,7 @@ Covers:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11735,6 +11737,23 @@ def _red_gate(*entries: str, counts: str, **extra) -> dict:
 _GREEN_GATE = {"output": "8 passed in 0.40s\n", "exit": 0}
 
 
+def _refusing_mkstemp(directory: Path):
+    """Stand-in ``tempfile.mkstemp`` that makes no new file in ``directory``, whoever runs it.
+
+    A read-only directory gives every user but root this EACCES refusal; root
+    writes into it all the same.
+    """
+    refused = os.path.realpath(directory)
+    real_mkstemp = tempfile.mkstemp
+
+    def mkstemp(suffix=None, prefix=None, dir=None, text=False):
+        if dir is not None and os.path.realpath(dir) == refused:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), dir)
+        return real_mkstemp(suffix, prefix, dir, text)
+
+    return mkstemp
+
+
 def _ci_log(*entries: str, counts: str) -> str:
     """`gh run view --log-failed` text: job, step and timestamp before each line."""
     body = ["Run ./tools/green_gate.sh", f"{_ESC}[31m...F....{_ESC}[0m", _SUMMARY_HEAD,
@@ -12005,19 +12024,19 @@ class TestRedTestCheckRepeatsOnce:
         assert repeat_case.notes() is None
 
     @pytest.mark.parametrize("fault", ["missing", "unreadable", "unwritable"])
-    def test_gate_not_repeated_without_a_writable_continuation_record(self, repeat_case, fault):
+    def test_gate_not_repeated_without_a_writable_continuation_record(self, repeat_case, monkeypatch, fault):
         red = _red_gate(_UNCHANGED_FAILED, counts="1 failed, 7 passed in 0.42s",
                         corrupt_record=fault == "unreadable")
         repeat_case.gate(red, _GREEN_GATE)
         if fault != "missing":
             repeat_case.write_record(("git_commit",), repeat_case.git("rev-parse", "HEAD"))
         before = repeat_case.record.read_bytes() if fault == "unwritable" else None
-        if fault == "unwritable":
-            repeat_case.record.parent.chmod(0o555)
-        try:
+        with monkeypatch.context() as refusing:
+            if fault == "unwritable":
+                # Permission bits do not stop root, so the record's directory
+                # refuses the note's temporary file here for every user.
+                refusing.setattr(tempfile, "mkstemp", _refusing_mkstemp(repeat_case.record.parent))
             outcome = repeat_case.run(record_it=False)
-        finally:
-            repeat_case.record.parent.chmod(0o755)
 
         assert outcome["step"] == "run_pre_push_script"
         assert len(repeat_case.gate_runs()) == 1
