@@ -1,7 +1,7 @@
 <!--
 DOC_STATUS
 TYPE: REFERENCE
-LAST_VERIFIED: 2026-10-13
+LAST_VERIFIED: 2026-12-26
 OWNER: RCX Core Team
 FOR_CURRENT_STATE: See STATUS.md and TASKS.md
 GROUNDING_TESTS: mu/tests/tools/test_workingrcx_fleet_classification.py, mu/tests/tools/test_worktree_lifecycle.py, mu/tests/tools/test_workingrcx_fleet_apply.py, mu/tests/tools/test_commit_executor_post_merge_cleanup.py, mu/tests/tools/test_pipeline_monitor_autofollow.py, mu/tests/tools/test_launch_wave.py, mu/tests/tools/test_recovery_gate.py
@@ -618,3 +618,154 @@ Completion evidence includes actual physical/behind counts, per-target source
 absence or retained current ref, verified byte/index/history preservation,
 destinations, and unresolved useful-work/PR owners. Code/test success leaves
 the live cleanup obligation CURRENT until committed actions verify those facts.
+
+## Lane archive
+
+`worktree_lifecycle.py --archive-lane <lane folder name> --reason <words>`
+makes a proven archive of one lane; with `--dry-run` it makes the same checks,
+prints what the archive would hold and writes nothing.
+`worktree_lifecycle.py --restore-archive <archive name> --into <new folder>`
+rebuilds the lane of an archive into a new folder. Both print one JSON object:
+`ARCHIVED`, `DRY_RUN` and `RESTORED` exit 0, `REFUSED` (nothing was written)
+and `FAILED` exit 3. Neither command takes a lane away, registers a worktree
+or changes a ref.
+
+ARCHIVE takes a lane by the name of its folder in `.scratch/worktrees` of the
+main checkout, never by a path, because the process check finds each command
+line that holds a lane's path. The folder must be a registered linked worktree
+of the repository, and it and its Git folder must name each other. Both
+commands ask Git in the safe environment of the completion code, so a caller's
+`GIT_DIR`, `GIT_INDEX_FILE` and the like have no say.
+
+### What an archive holds
+
+An archive is a folder in `rcx_lane_archives/` under the common Git folder.
+Its name joins with `+` the lane's name, the time (UTC, in microseconds) and
+the sha256 of its lane list, so a change in a list itself is seen as well.
+It holds:
+
+- `lane-list.json`: each entry of the lane's folder, the top included, with
+  its path, kind and permission bits; for a file also its size, sha256, Git
+  blob id and modification time in nanoseconds; for a link its target. Beside
+  them the branch that HEAD names (or none), the commit that HEAD stands for,
+  the origin/dev commit that the archive counts on, the reason, and the sha256
+  of the Git folder's list and of the pack.
+- `lane-contents/`: the content of each file of the lane whose blob the
+  history of that origin/dev commit does not hold, named by its blob id.
+- `git-folder-list.json` and `git-folder-contents/`: the lane's own Git folder
+  under `worktrees/`, file by file, listed in the same form.
+- `objects.pack`: each Git object that the lane names through HEAD, the reflog
+  of HEAD, `ORIG_HEAD`, `FETCH_HEAD` or the index, with all that these reach,
+  except what the history of the origin/dev commit holds. For the index this
+  is what Git's `rev-list --indexed-objects` counts: its entries, the trees
+  that it caches and the regular-file versions of a settled conflict that it
+  keeps.
+
+A content that the lane holds both as a file and in an object of its own is
+kept in both parts; neither part needs the other to be read. No other branch,
+stash or lane counts as a place where content is kept.
+
+Not kept: owner and group, hard-link relations, holes in sparse files, every
+time but a file's modification time, and the two extended attributes that
+macOS sets by itself, `com.apple.provenance` and `com.apple.macl`.
+
+### Refused lanes
+
+ARCHIVE refuses a lane, before it writes anything, when the lane holds an
+entry that is no file, folder or link, or one on another file system; an
+entry with any other extended attribute (a resource fork is one), a file flag
+(an immutable file has one) or an access list; a file that its owner cannot
+read, or a folder that its owner cannot read, write and enter; or a repository
+of its own, that is an entry named `.git` in whatever case below its top, or a
+folder with `HEAD`, `objects` and `refs`. It also refuses a lane whose HEAD
+stands for no commit, one for which Git lacks an object that the pack would
+hold, and one whose Git folder holds anything besides `HEAD`, `logs/HEAD`,
+`ORIG_HEAD`, `FETCH_HEAD`, `index`, `commondir`, `gitdir`, `COMMIT_EDITMSG`,
+`locked` and empty folders: an unfinished merge, rebase or bisect keeps files
+of its own there, and they can name commits that nothing else names.
+
+Both commands refuse a repository in which the history of the origin/dev
+commit is not whole: a shallow one, and one in which Git's list of the objects
+of that history ends with an error. That list shows that each object of the
+history is there. Whether its content is undamaged stays the business of
+`git fsck`, except for the contents that a rebuild reads and compares.
+
+### The proof
+
+The archive is written under a temporary name (`.tmp-...`) and flushed to
+disk. It gets its name only after a proof in three parts:
+
+1. What the archive gives back: the lists and the pack are compared with
+   their hashes, and the archive is rebuilt in a second temporary folder
+   (`.rebuild-...`) beside it, from the archive and the history of the
+   origin/dev commit alone. The rebuilt files and Git folder have to equal the
+   lists. A stored content that the history holds, or that no entry of the
+   lists has, is in excess.
+2. Whether this is the whole lane: the lane's folder and its Git folder are
+   read again from their tops, with the checks for refused content and without
+   the lists, and compared with the rebuilt copies. Git is asked again which
+   branch HEAD names and which commit it stands for.
+3. The objects: Git takes the pack into an empty repository with no other
+   source of objects and checks each object in it. A walk from each object
+   that the lane names, read from the rebuilt copy and the list, stops at the
+   history of the origin/dev commit. An object that it meets and finds neither
+   in the pack nor in that history is missing; an object of the pack that it
+   never meets, or that the history holds, is in excess.
+
+A misfit ends the command with an error that names the entry, HEAD or the
+object, and no archive gets a name of its own. After the proof the rebuilt
+copy is removed, and the last step gives the archive its name by a rename
+that never replaces anything. A call that ends with an error removes its
+temporary folders and names what the system does not let it delete. Whether
+the name outlasts a power cut right after the rename is left open here; the
+lane removal command of a later wave is to flush it before a lane goes.
+
+### What the names say
+
+A name of its own is a proven copy of a lane that was at rest while the
+command ran, and says nothing about the time after that: the lane can have
+changed since, the archive can have been damaged, and the origin/dev commit
+that it counts on can have gone. The command does not ask whether the lane is
+at rest, and it holds nobody off. The second reading finds a change that came
+after the first one and is still there, but no number of readings finds every
+change, so the archive of a lane in use promises nothing. A temporary name was
+never finished and can be deleted once neither command runs. An archive counts
+on the named origin/dev commit staying in the repository, which it does as
+long as dev only moves forward.
+
+ARCHIVE takes no lane away. Before a lane goes, its archive has to be rebuilt
+afresh and successfully, with the check of its objects and of the commit that
+it counts on, and then compared with the lane while nobody can change it.
+That is the task of the lane removal command of a later wave, and nothing to
+do by hand.
+
+### RESTORE
+
+RESTORE rebuilds an archive into a new folder: `lane/` with the lane's files,
+`git-folder/` with its Git folder, `objects.pack` and the two lists. The pack
+holds only the objects that the history of the named origin/dev commit lacks;
+the others are read from the repository. The lane list says which branch HEAD
+named, which commit it stood for and which origin/dev commit the archive
+counts on, also after the branch has gone or moved. The lane's `.git` file
+names its old registration, which another lane may hold by now, so it comes
+back under another name that is free in `lane/`: `.git.archived`, else
+`.git.archived-2` and so on. The command prints that name. No other `.git`
+entry can be in an archive. The copy of the Git folder names the folder that
+holds the new one as its common folder (`../..`), and Git would take that
+copy for a repository where that folder has `objects` and `refs` folders; so
+before its last rename RESTORE asks Git once more, in the new folder, in
+`lane/` and in `git-folder/`, and ends with an error if Git finds a
+repository there or above.
+
+RESTORE refuses, before it writes anything, when a list or the pack lacks the
+hash that names it, when Git lacks the named origin/dev commit or the whole of
+its history, when anything stands at the new folder's place, or when Git,
+asked in the folder that is to hold it, finds a repository of any kind. Git is
+asked this at the start and once more in the restored folders, as said above;
+a repository that somebody makes above the new folder after that is not
+RESTORE's business. Until the new folder has passed the first and third parts
+of the proof and that second question, it stands beside its place under a
+temporary name that begins with its own. Then a rename that never replaces
+anything gives it its name: something that appears at its place by then, an
+empty folder or a link to nothing included, stays as it is, and RESTORE ends
+with an error that says so.

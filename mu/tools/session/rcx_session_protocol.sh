@@ -75,6 +75,8 @@ echo "(c) KEY PIPELINE COMMANDS — run via the pipeline. <X>/<Y>/<mode> are"
 echo "    founder-chosen placeholders, never a hardcoded provider:"
 echo "    - python3 mu/tools/executors/set_roles.py --implementer <X> --reviewer <Y>"
 echo "    - python3 mu/tools/session/set_orchestrator_mode.py --mode <mode> --apply"
+echo "    - python3 mu/tools/executors/worktree_lifecycle.py --archive-lane <lane folder name> --reason <words> [--dry-run]"
+echo "    - python3 mu/tools/executors/worktree_lifecycle.py --restore-archive <archive name> --into <new folder>"
 echo "    This protocol script NEVER runs the apply form — preflight Step 0 owns it."
 echo ""
 
