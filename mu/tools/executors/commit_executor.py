@@ -353,6 +353,13 @@ CI_REQUIRED_PENDING_BUCKETS = {"pending"}
 CI_REQUIRED_PASSING_STATES = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 CI_REQUIRED_FAILING_STATES = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"}
 CI_REQUIRED_PENDING_STATES = {"PENDING", "IN_PROGRESS", "QUEUED", "REQUESTED", "WAITING", "EXPECTED"}
+# Continuation-record key of the notes for red test checks that were run once
+# more (see _note_red_check_repeat): one per check and commit, used up when
+# written, never evidence of a green check.
+RED_CHECK_REPEATS_KEY = "red_check_repeats"
+# Bound on waiting for GitHub to show the job its rerun of failed jobs started.
+CI_RERUN_START_TIMEOUT_S = 300
+CI_RERUN_START_POLL_S = 10
 EXPECTED_PR_CHECK_SURFACE = (
     "engine-run-schema",
     "green-gate",
@@ -9198,6 +9205,9 @@ def _write_continuation_record(
     )
     if isinstance(candidate_sha, str) and re.fullmatch(r"[0-9a-f]{64}", candidate_sha):
         payload["staged_candidate_sha256"] = candidate_sha
+    if RED_CHECK_REPEATS_KEY in existing_payload:
+        # A repeat of a red test check stays used up at every later checkpoint.
+        payload[RED_CHECK_REPEATS_KEY] = existing_payload[RED_CHECK_REPEATS_KEY]
     if any(key in existing_payload for key in ("protected_merge_intent", "merge_wrapper_timeout")):
         # A checkpoint cannot erase or rebind an already-spent merge request.
         for key in ("handoff_sha", "target_branch", "commit_sha", "receipt_decision", "pr_number"):
@@ -13993,7 +14003,404 @@ def _midpoll_conflict_recheck_before_ci_failure(
     )
 
 
+# ── Red test check: one repeat per check and commit ──────────────────────
+# After the wave's own commit two checks run tests: the local pre-push gate
+# (Step 11) and the required CI checks (Steps 14-15). A red check whose output
+# names every failing test, each in a Python file the branch leaves unchanged
+# against its base branch, with nothing else in the check red, runs once more
+# in the same run, and the result of that repeat stands. The continuation
+# record notes the repeat before it starts; the note only says that the one
+# repeat for this check and commit was decided and is used up.
+_RED_CHECK_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# `gh run view --log-failed` prefixes each line with the job, the step and a
+# timestamp; GitHub puts a byte-order mark before a log's first timestamp.
+_RED_CHECK_CI_LOG_PREFIX_RE = re.compile(
+    r"^[^\t\n]*\t[^\t\n]*\t\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?"
+)
+_RED_CHECK_SUMMARY_HEAD_RE = re.compile(r"=+ short test summary info =+")
+_RED_CHECK_FINAL_LINE_RE = re.compile(
+    r"(?:=+ )?(?P<stats>\d+ [a-z]+(?:, \d+ [a-z]+)*) in \d+(?:\.\d+)?s"
+    r"(?: \(\d+:\d\d:\d\d\))?(?: =+)?"
+)
+_RED_CHECK_ENTRY_RE = re.compile(r"(?:FAILED|ERROR) (?P<path>.+?\.py)(?:::.*| - .*)?")
+_RED_CHECK_FAILING_WORDS = frozenset({"failed", "error", "errors"})
+_RED_CHECK_JOB_LINK_RE = re.compile(
+    r"https://github\.com/[^/\s]+/[^/\s]+/actions/runs/(\d+)/job/(\d+)"
+)
+
+
+def _named_failing_tests(output: str) -> list[str]:
+    """Return the pytest summary lines naming failing tests, or [] if incomplete.
+
+    Only lines inside pytest's short test summary are entries, so a line
+    elsewhere in the output that looks like one never fills the list. The
+    output must hold a final count line with failures or errors, and its
+    summaries must name at least as many failing tests as those lines count.
+    A test that ended in an error counts as failing.
+    """
+    named: list[str] = []
+    counted = 0
+    in_summary = False
+    for raw in (output or "").split("\n"):
+        line = _RED_CHECK_ANSI_RE.sub(
+            "", _RED_CHECK_CI_LOG_PREFIX_RE.sub("", raw, count=1)
+        ).rstrip()
+        if _RED_CHECK_SUMMARY_HEAD_RE.fullmatch(line):
+            in_summary = True
+            continue
+        final = _RED_CHECK_FINAL_LINE_RE.fullmatch(line)
+        if final is not None:
+            for part in final.group("stats").split(", "):
+                number, word = part.split(" ", 1)
+                if word in _RED_CHECK_FAILING_WORDS:
+                    counted += int(number)
+            in_summary = False
+            continue
+        if in_summary and _RED_CHECK_ENTRY_RE.fullmatch(line):
+            named.append(line)
+    if counted == 0 or len(named) < counted:
+        return []
+    return named
+
+
+def _red_check_tests_unchanged(repo_root: Path, base_branch: str, entries: list[str]) -> bool:
+    """True only when each named test is in a tracked Python file the branch leaves unchanged.
+
+    Checks name tests through the repository's ``tests/`` link while Git has
+    them under ``mu/tests/``; both spellings are the same file. Git output is
+    read NUL-delimited, a rename lists both of its sides, and a changed link or
+    directory on the way to a test counts as a change of that test.
+    """
+    changed = set(_run(
+        ["git", "diff", "--name-only", "-z", "--no-renames",
+         f"origin/{base_branch}...HEAD", "--"],
+        cwd=repo_root, timeout=60,
+    ).stdout.split("\0")) - {""}
+    tracked = set(_run(
+        ["git", "ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"],
+        cwd=repo_root, timeout=60,
+    ).stdout.split("\0")) - {""}
+    root = os.path.realpath(repo_root)
+    for entry in entries:
+        match = _RED_CHECK_ENTRY_RE.fullmatch(entry)
+        if match is None:
+            return False
+        name = match.group("path")
+        if name.startswith("/") or any(part in ("", ".", "..") for part in name.split("/")):
+            return False
+        resolved = os.path.relpath(os.path.realpath(os.path.join(root, name)), root)
+        if resolved == ".." or resolved.startswith("../"):
+            return False
+        if not resolved.endswith(".py") or resolved not in tracked:
+            return False
+        for spelled in (name, resolved):
+            parts = spelled.split("/")
+            if any("/".join(parts[:index]) in changed for index in range(1, len(parts) + 1)):
+                return False
+    return True
+
+
+def _note_red_check_repeat(
+    repo_root: Path,
+    *,
+    check: str,
+    output: str,
+    base_branch: str | None,
+    continuation_path: Path,
+    log: Any,
+    commit: str | None = None,
+) -> bool:
+    """Decide the one repeat of a red test check and note it before it starts.
+
+    ``check`` is ``"pre_push"`` or ``"ci"``. The repeat is decided only when
+    the output names every failing test, each named test is in a Python file
+    the branch leaves unchanged against ``base_branch``, the check ran on the
+    local HEAD commit (``commit`` names the commit CI ran on), and the
+    continuation record can be read, holds no note for this check and commit,
+    and takes the new note. The note says that the repeat was decided and is
+    used up, not that it ran or how it ended. Returns whether the note is now
+    in the record; without it there is no repeat.
+    """
+    emit = log if log is not None else (lambda _message: None)
+    label = "local pre-push gate" if check == "pre_push" else "required CI check"
+
+    def _skip(reason: str) -> bool:
+        emit(f"Red {label} not repeated: {reason}")
+        return False
+
+    if not base_branch:
+        return _skip("no base branch to compare the failing tests against")
+    failing = _named_failing_tests(output)
+    if not failing:
+        return _skip("its output does not name every failing test")
+    try:
+        head = _run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=repo_root, timeout=30,
+        ).stdout.strip()
+        unchanged = _red_check_tests_unchanged(repo_root, base_branch, failing)
+    except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
+        return _skip(f"the branch's changes could not be read: {exc}")
+    if not re.fullmatch(r"[0-9a-f]{40}", head) or (commit is not None and commit != head):
+        return _skip("the check did not run on the local HEAD commit")
+    if not unchanged:
+        return _skip(
+            "a failing test is in a file the branch changes or is not a tracked Python file"
+        )
+    saved = _read_continuation_record(continuation_path)
+    if saved is None:
+        return _skip("the continuation record is missing or unreadable")
+    notes = saved.get(RED_CHECK_REPEATS_KEY, [])
+    if not isinstance(notes, list) or not all(isinstance(note, dict) for note in notes):
+        return _skip("the continuation record's repeat notes are malformed")
+    if any(note.get("check") == check and note.get("commit") == head for note in notes):
+        return _skip(f"it already ran once more for commit {head[:12]}")
+    entry = {"check": check, "commit": head, "failing_tests": failing}
+    try:
+        _atomic_write_fsynced_json(
+            continuation_path, {**saved, RED_CHECK_REPEATS_KEY: [*notes, entry]},
+        )
+    except OSError as exc:
+        return _skip(f"the note could not be written to the continuation record: {exc}")
+    shown = "; ".join(failing)
+    if len(shown) > 1000:
+        shown = shown[:1000] + " ..."
+    emit(
+        f"Repeating the red {label} once for commit {head[:12]}; failing tests in "
+        f"files the branch leaves unchanged: {shown}"
+    )
+    return True
+
+
+def _run_pre_push_gate(
+    repo_root: Path,
+    pre_push_script: Path,
+    *,
+    base_branch: str,
+    continuation_path: Path,
+    log: Any,
+) -> None:
+    """Run Step 11's gate, once more when only failing tests of unchanged files made it red.
+
+    The gate stops at its first red part, so a red test run in its output is
+    its only red part. A timeout is never repeated. The second run's outcome
+    (pass, failure or timeout) is the gate's result.
+    """
+
+    def _gate() -> None:
+        # Validation child: strip the live pipeline lane bus and every
+        # invocation-owned role/pager override so the repository's own tests
+        # resolve their temporary .agent_bus and default routing instead of the
+        # live pipeline lane.
+        _run(
+            ["bash", str(pre_push_script)],
+            cwd=repo_root,
+            timeout=PRE_PUSH_FAST_TIMEOUT_S,
+            env=_commit_validation_env(),
+        )
+
+    try:
+        _gate()
+        return
+    except subprocess.CalledProcessError as exc:
+        first_failure = exc
+    output = "\n".join(
+        part for part in (first_failure.stdout, first_failure.stderr)
+        if isinstance(part, str) and part
+    )
+    if not _note_red_check_repeat(
+        repo_root,
+        check="pre_push",
+        output=output,
+        base_branch=base_branch,
+        continuation_path=continuation_path,
+        log=log,
+    ):
+        raise first_failure
+    _gate()
+
+
+def _required_checks_json(repo_root: Path, pr_number: str) -> list[dict[str, Any]] | None:
+    """Return GitHub's required-check list for the PR, or None if its answer does not say."""
+    try:
+        proc = _run(
+            ["gh", "pr", "checks", pr_number, "--required", "--json", "name,state,bucket,link"],
+            cwd=repo_root, check=False, timeout=60,
+        )
+        checks = json.loads(proc.stdout or "")
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if proc.returncode not in (0, 8) or not isinstance(checks, list) or not checks:
+        return None
+    if not all(isinstance(check, dict) for check in checks):
+        return None
+    return checks
+
+
+def _rerun_red_required_check(
+    repo_root: Path,
+    *,
+    pr_number: str,
+    base_branch: str,
+    continuation_path: Path,
+    log: Any,
+    step_label: str,
+) -> bool:
+    """Start GitHub's rerun of failed jobs once for a red required check.
+
+    Only when exactly one required check is not green and it failed (not
+    cancelled or timed out), GitHub lists exactly one job of its run as not
+    green, that job is the check's job, exactly one of its steps is not green
+    (skipped steps aside), and the job's failed log names every failing test,
+    each in a file the branch leaves unchanged. The note is written before
+    GitHub is asked for the rerun. Returns True once GitHub shows the check
+    with a new job, and False when any part is refused or not shown in time;
+    then the first result stands.
+    """
+    emit = log if log is not None else (lambda _message: None)
+
+    def _skip(reason: str) -> bool:
+        emit(f"{step_label}: red required CI check not rerun: {reason}")
+        return False
+
+    checks = _required_checks_json(repo_root, pr_number)
+    if checks is None:
+        return _skip("GitHub's required-check list could not be read")
+    red = [
+        check for check in checks
+        if str(check.get("bucket") or "") not in CI_REQUIRED_PASSING_BUCKETS
+    ]
+    if len(red) != 1:
+        return _skip(f"{len(red)} required checks are not green")
+    failed = red[0]
+    name = str(failed.get("name") or "")
+    link_match = _RED_CHECK_JOB_LINK_RE.fullmatch(str(failed.get("link") or ""))
+    if (failed.get("bucket") != "fail" or failed.get("state") != "FAILURE"
+            or not name or link_match is None):
+        return _skip(
+            f"required check {name or '?'} did not end as a failed GitHub Actions job"
+        )
+    run_id, job_id = link_match.groups()
+    try:
+        view = _run(
+            ["gh", "run", "view", run_id, "--json", "headSha,jobs"],
+            cwd=repo_root, check=False, timeout=60,
+        )
+        run = json.loads(view.stdout or "") if view.returncode == 0 else None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        run = None
+    jobs = run.get("jobs") if isinstance(run, dict) else None
+    if not isinstance(jobs, list) or not jobs or not all(isinstance(job, dict) for job in jobs):
+        return _skip(f"GitHub's job list for run {run_id} could not be read")
+    not_green = [job for job in jobs if job.get("conclusion") not in ("success", "skipped")]
+    if len(not_green) != 1:
+        return _skip(f"{len(not_green)} jobs of run {run_id} are not green")
+    job = not_green[0]
+    steps = job.get("steps")
+    if (str(job.get("databaseId")) != job_id or job.get("status") != "completed"
+            or job.get("conclusion") != "failure" or not isinstance(steps, list)
+            or not all(isinstance(step, dict) for step in steps)):
+        return _skip(f"the red job of run {run_id} is not the failed job of check {name}")
+    red_steps = [step for step in steps if step.get("conclusion") not in ("success", "skipped")]
+    if len(red_steps) != 1 or red_steps[0].get("conclusion") != "failure":
+        return _skip(f"{len(red_steps)} steps of job {job_id} are not green")
+    head_sha = run.get("headSha")
+    if not isinstance(head_sha, str) or not head_sha:
+        return _skip(f"GitHub does not say which commit run {run_id} tested")
+    try:
+        failed_log = _run(
+            ["gh", "run", "view", run_id, "--log-failed"],
+            cwd=repo_root, check=False, timeout=180,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return _skip(f"the failed job's log could not be read: {exc}")
+    if failed_log.returncode != 0:
+        return _skip(f"the failed job's log could not be read (exit {failed_log.returncode})")
+    if not _note_red_check_repeat(
+        repo_root,
+        check="ci",
+        output=failed_log.stdout or "",
+        base_branch=base_branch,
+        continuation_path=continuation_path,
+        log=log,
+        commit=head_sha,
+    ):
+        return False
+    try:
+        rerun = _run(
+            ["gh", "run", "rerun", run_id, "--failed"],
+            cwd=repo_root, check=False, timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return _skip(f"GitHub's rerun of failed jobs could not be requested: {exc}")
+    if rerun.returncode != 0:
+        detail = (rerun.stderr or rerun.stdout or "").strip()[:300]
+        return _skip(f"GitHub refused the rerun of run {run_id}: {detail}")
+    old_links = {str(check.get("link") or "") for check in checks}
+    deadline = time.monotonic() + CI_RERUN_START_TIMEOUT_S
+    while True:
+        current = _required_checks_json(repo_root, pr_number) or []
+        same = [check for check in current if check.get("name") == name]
+        if same and all(str(check.get("link") or "") not in old_links for check in same):
+            emit(
+                f"{step_label}: GitHub started the failed job of required check {name} "
+                f"again (run {run_id}); waiting for the new result"
+            )
+            return True
+        if time.monotonic() >= deadline:
+            return _skip(
+                f"GitHub did not show a new job for required check {name} within "
+                f"{CI_RERUN_START_TIMEOUT_S}s"
+            )
+        time.sleep(CI_RERUN_START_POLL_S)
+
+
 def _wait_for_pr_ci(
+    repo_root: Path,
+    *,
+    pr_number: str,
+    result: dict[str, Any],
+    continuation_path: Path,
+    target_branch: str,
+    log: Any = None,
+    step_label: str = "Step 14",
+    midpoll_autoresolve: dict[str, Any] | None = None,
+    base_branch: str | None = None,
+) -> dict[str, Any] | None:
+    """Wait for required CI; a red check may run once more for this commit.
+
+    ``base_branch`` (the wave's base branch) enables the repeat: when the wait
+    ends red with a test failure, :func:`_rerun_red_required_check` may start
+    GitHub's rerun of failed jobs once, and then the result of a second wait
+    stands. Without ``base_branch``, or when no rerun starts, the first
+    result stands.
+    """
+    wait_args: dict[str, Any] = {
+        "pr_number": pr_number,
+        "result": result,
+        "continuation_path": continuation_path,
+        "target_branch": target_branch,
+        "log": log,
+        "step_label": step_label,
+        "midpoll_autoresolve": midpoll_autoresolve,
+    }
+    response = _wait_for_pr_ci_result(repo_root, **wait_args)
+    if (response is None or not base_branch
+            or response.get("step") != "wait_ci"
+            or response.get("failure_class") != "test_failure"):
+        return response
+    if not _rerun_red_required_check(
+        repo_root,
+        pr_number=pr_number,
+        base_branch=base_branch,
+        continuation_path=continuation_path,
+        log=log,
+        step_label=step_label,
+    ):
+        return response
+    return _wait_for_pr_ci_result(repo_root, **wait_args)
+
+
+def _wait_for_pr_ci_result(
     repo_root: Path,
     *,
     pr_number: str,
@@ -18291,15 +18698,14 @@ def _run_post_commit_pipeline_impl(
                     )
                 else:
                     try:
-                        # Validation child: strip the live pipeline lane bus and
-                        # every invocation-owned role/pager override so the
-                        # repository's own tests resolve their temporary .agent_bus
-                        # and default routing instead of the live pipeline lane.
-                        _run(
-                            ["bash", str(pre_push_script)],
-                            cwd=repo_root,
-                            timeout=PRE_PUSH_FAST_TIMEOUT_S,
-                            env=_commit_validation_env(),
+                        # The gate runs once more when only failing tests of
+                        # files the branch leaves unchanged made it red.
+                        _run_pre_push_gate(
+                            repo_root,
+                            pre_push_script,
+                            base_branch=base_branch,
+                            continuation_path=continuation_path,
+                            log=log,
                         )
                     except subprocess.CalledProcessError as exc:
                         detail = _tail_failure_excerpt(
@@ -18503,6 +18909,7 @@ def _run_post_commit_pipeline_impl(
                 "branch_name": target_branch,
                 "wave_id": str(handoff.get("wave_id") or ""),
             },
+            base_branch=base_branch,
         )
         if ci_response is not None:
             return ci_response
@@ -18796,6 +19203,7 @@ def _run_post_commit_pipeline_impl(
         target_branch=target_branch,
         log=log,
         step_label="Step 15 pre-merge",
+        base_branch=base_branch,
     )
     if pre_merge_ci_response is not None:
         return pre_merge_ci_response
@@ -18964,6 +19372,7 @@ def _run_post_commit_pipeline_impl(
                     target_branch=target_branch,
                     log=log,
                     step_label="Step 15 late auto-resolve",
+                    base_branch=base_branch,
                 )
                 if ci_response is not None:
                     return ci_response
@@ -18999,6 +19408,12 @@ def _complete_post_merge_pipeline(
     # lifecycle finalization even if root resolution, fetch, or ff-only sync
     # fails before merge_sha can be populated.
     result["remote_pr_merged"] = True
+    # The record is removed after the merge; the landing's result keeps each
+    # note of a red test check that was run once more (no notes, no entry).
+    saved_continuation = _read_continuation_record(continuation_path) or {}
+    repeat_notes = saved_continuation.get(RED_CHECK_REPEATS_KEY)
+    if isinstance(repeat_notes, list) and repeat_notes:
+        result[RED_CHECK_REPEATS_KEY] = list(repeat_notes)
     if verified_merge_sha:
         result["merge_sha"] = verified_merge_sha
         result["post_merge_followup"] = {
@@ -19354,6 +19769,16 @@ def _stranded_landing_authority(
     }
 
 
+def _continuation_record_wave_id(path: Any) -> str:
+    """Return the wave id a ``commit_executor_<wave_id>.json`` record is named for, or ''."""
+    name = getattr(path, "name", "")
+    prefix, suffix = "commit_executor_", ".json"
+    if not isinstance(name, str) or not name.startswith(prefix) or not name.endswith(suffix):
+        return ""
+    wave_id = name[len(prefix):-len(suffix)]
+    return wave_id if WAVE_ID_RE.fullmatch(wave_id) else ""
+
+
 def land_stranded_pr(
     repo_root: Path,
     pr_number: str,
@@ -19401,7 +19826,8 @@ def land_stranded_pr(
             fail-closed otherwise);
       (v)   run the EXISTING Step 14-16 merge phase
             (:func:`_run_post_commit_pipeline` with Steps 11-13 pre-marked
-            complete), which merges via ``merge_pr.sh`` WITHOUT ``--admin`` and
+            complete) under the wave id of the record that authorized the
+            landing, which merges via ``merge_pr.sh`` WITHOUT ``--admin`` and
             re-invokes the same helper on any mid-gate re-conflict.
 
     Returns the merge-phase result dict on success, or a fail-closed error dict
@@ -19479,6 +19905,18 @@ def land_stranded_pr(
         (authority.get("record") or {}).get("commit_sha") or ""
     ).strip()
     authorized_record_path = authority.get("path")
+    # The merge phase records the PR's lifecycle under a wave id. Hand it the id
+    # of the wave whose continuation record authorized this landing (the record
+    # file is named for it), never the PR's branch name, which carries the
+    # pipeline's branch prefix and a slash.
+    landing_wave_id = _continuation_record_wave_id(authorized_record_path)
+    if not landing_wave_id:
+        return _fail_closed(
+            "authority",
+            f"the continuation record that authorized PR #{pr_number} "
+            f"({getattr(authorized_record_path, 'name', authorized_record_path)}) "
+            "is not named for a wave id; refusing to land it",
+        )
 
     # (ii) Fetch the PR head. `git fetch` updates ONLY remote-tracking refs /
     # FETCH_HEAD — it does NOT touch the working tree, the index, or HEAD, so it is
@@ -19634,7 +20072,7 @@ def land_stranded_pr(
     # Step 15 (bot-review-wait + sanctioned auto-defer), and Step 16 (merge via
     # merge_pr.sh, NO --admin). The merge is NOT reimplemented here.
     handoff: dict[str, Any] = {
-        "wave_id": head_ref,
+        "wave_id": landing_wave_id,
         "task_id": f"land-stranded-pr-{pr_number}",
         "pr_title": "",
         "pr_body": "",
@@ -19650,11 +20088,8 @@ def land_stranded_pr(
     # Thread the SAME continuation record that authorized this landing (matched on
     # target_branch + pr_number above) so a successful merge CLEARS it
     # (_clear_continuation_record) — a re-land of the now-merged PR then fails
-    # closed at the authority gate. authorized_record_path is always set once the
-    # gate authorized; the fallback only guards an unexpected shape.
-    continuation_path = authorized_record_path or _continuation_record_path(
-        repo_root, head_ref
-    )
+    # closed at the authority gate. The wave id check above proved it is set.
+    continuation_path = authorized_record_path
     return _run_post_commit_pipeline(
         handoff=handoff,
         repo_root=repo_root,
