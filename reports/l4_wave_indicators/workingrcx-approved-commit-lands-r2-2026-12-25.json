@@ -1,0 +1,25 @@
+{
+  "wave_id": "workingrcx-approved-commit-lands-r2-2026-12-25",
+  "repeat_run_speedup_ratio": 1.008974,
+  "parity_diff_count": 3,
+  "net_host_semantic_delta": 0,
+  "step_growth_slope": 0.220648,
+  "repeat_run_raw_seconds": [
+    0.222628,
+    0.220648
+  ],
+  "step_growth_points": [
+    {
+      "step": 1,
+      "elapsed_seconds": 0.222628
+    },
+    {
+      "step": 2,
+      "elapsed_seconds": 0.443276
+    }
+  ],
+  "parity_diff_source": "tools/checks/check_js_debt.sh",
+  "collection_timestamp_utc": "2026-12-26T02:42:41Z",
+  "collector_version": "2.3.0",
+  "comparison_commit": "6aec9047ec2aad888793a7bd4adea489cb985633"
+}

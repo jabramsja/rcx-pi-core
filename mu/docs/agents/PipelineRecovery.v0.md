@@ -546,6 +546,8 @@ After recovery, the pipeline resumes at the failed step using existing mechanism
 2. **Commit continuation** — `commit_executor.py:_load_post_commit_continuation()` resumes post-commit steps from continuation records.
 3. **Dispatch retry** — `executor_dispatch.py` retry loop (line ~1098-1144) with `_clear_phase_b_state_for_retry()` and `_auto_refresh_routing()`.
 
+**A red test check may already have run once more.** Before recovery sees a red `run_pre_push_script` or `wait_ci` result, the commit executor may already have run that check once more for the same commit, in the same run: the local pre-push gate again, or the failed CI job through GitHub's own rerun of failed jobs. It does so at most once per check and commit, and only when the check's output names every failing test, each of them in a Python file the branch leaves unchanged against its base branch, with nothing else in the check red; the red result recovery then sees is that repeat's own result, handled like any other red check. The note of each repeat is in the commit continuation record (`commit_executor_<wave_id>.json` under the bus's `executors/` directory), key `red_check_repeats`: the check, the commit and the summary line of each failing test, written before the repeat started. A note means only that the one repeat for this check and commit is used up, never that it ran, how it ended, or that the check is green. The record is removed after the merge; the landing's result lists the notes.
+
 The recovery gate hooks into the dispatch retry loop between `_is_terminal_executor_outcome()` and the retry sleep. Returns modified result with `status: "recovered"` (loop retries) or original result (loop handles normally).
 
 ---

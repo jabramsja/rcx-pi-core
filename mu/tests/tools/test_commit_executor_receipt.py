@@ -11588,3 +11588,595 @@ class TestRequiredCIGreenGuard:
         assert response["failure_class"] == "unknown_error"
         assert response["ci_failures"] == []
         assert "test\tpending" in response["ci_checks_output"]
+
+
+# ── Red test check: one repeat per check and commit ──────────────────────────
+#
+# After the wave's own commit the local pre-push gate and the required CI
+# checks run tests. These regressions drive the real post-commit pipeline and
+# the real CI wait. The gate and GitHub are stand-in scripts outside the
+# fixture repository that record one JSON record per call; Git is real.
+
+_REPEAT_WAVE = "repeat-wave"
+_REPEAT_BRANCH = "jabramsja/repeat-wave"
+_REPEAT_PR = "4242"
+_REPEAT_RUN = "111"
+_REPEAT_REPO_URL = "https://github.com/acme/widgets"
+_REPEAT_SELECTORS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS")
+_SUMMARY_HEAD = "=========================== short test summary info ============================"
+_UNCHANGED_FAILED = "FAILED tests/tools/test_unchanged.py::test_unchanged - AssertionError: flaky"
+_UNCHANGED_ERROR = "ERROR tests/tools/test_unchanged.py::test_unchanged - RuntimeError: setup broke"
+_BOM = chr(0xFEFF)
+_ESC = chr(27)
+
+# Stand-in gate: plays one planned outcome per run and records, for each run,
+# the repeat notes the continuation record holds when the run starts.
+_GATE_STANDIN = r'''
+import json
+import pathlib
+import sys
+import time
+
+state = pathlib.Path(@STATE@)
+record = pathlib.Path(@RECORD@)
+runs = state / "gate_runs.jsonl"
+plan = json.loads((state / "gate_plan.json").read_text())
+number = len(runs.read_text().splitlines()) if runs.exists() else 0
+step = plan[min(number, len(plan) - 1)]
+try:
+    saved = json.loads(record.read_text())
+except (OSError, ValueError):
+    saved = None
+notes = saved.get("red_check_repeats") if isinstance(saved, dict) else None
+with runs.open("a") as handle:
+    handle.write(json.dumps({"run": number + 1, "notes": notes}) + "\n")
+sys.stdout.buffer.write(step.get("output", "").encode("utf-8"))
+sys.stdout.flush()
+if step.get("corrupt_record"):
+    record.write_text("{not json")
+time.sleep(step.get("sleep", 0))
+sys.exit(step.get("exit", 0))
+'''
+
+# Stand-in gh: answers the CI wait from a scenario. GitHub's rerun of failed
+# jobs flips nothing by itself; the new job shows only once the required-check
+# list has been asked for it ``show_after`` times, and until then every answer
+# is the old red one.
+_GH_STANDIN = r'''
+import json
+import pathlib
+import sys
+
+state_dir = pathlib.Path(@STATE@)
+record = pathlib.Path(@RECORD@)
+args = sys.argv[1:]
+with (state_dir / "gh_calls.jsonl").open("a") as handle:
+    handle.write(json.dumps(args) + "\n")
+scenario_path = state_dir / "gh_scenario.json"
+if not scenario_path.exists():
+    sys.stderr.write("stand-in gh has no answer\n")
+    sys.exit(1)
+scenario = json.loads(scenario_path.read_text())
+state_path = state_dir / "gh_state.json"
+state = (json.loads(state_path.read_text()) if state_path.exists()
+         else {"reruns": 0, "polls": 0, "shown": False, "notes_at_rerun": None})
+
+
+def finish(text="", code=0, error=""):
+    state_path.write_text(json.dumps(state))
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stderr.write(error)
+    sys.exit(code)
+
+
+def record_notes():
+    try:
+        saved = json.loads(record.read_text())
+    except (OSError, ValueError):
+        return None
+    return saved.get("red_check_repeats") if isinstance(saved, dict) else None
+
+
+pr, run = scenario["pr"], scenario["run"]
+checks = scenario["second_checks"] if state["shown"] else scenario["checks"]
+if args == ["pr", "view", pr, "--json", "mergeable,mergeStateStatus"]:
+    finish(json.dumps({"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}))
+if args == ["pr", "checks", pr, "--required", "--json", "name,state,bucket,link"]:
+    if state["reruns"]:
+        state["polls"] += 1
+        if state["polls"] >= scenario["show_after"]:
+            state["shown"] = True
+            checks = scenario["second_checks"]
+    finish(json.dumps(checks))
+if args == ["pr", "checks", pr, "--required", "--json", "name,state,bucket"]:
+    finish(json.dumps([{key: check[key] for key in ("name", "state", "bucket")} for check in checks]))
+if args in (["pr", "checks", pr, "--required"], ["pr", "checks", pr, "--watch", "--required"]):
+    text = "".join(f"{c['name']}\t{c['bucket']}\t1m\t{c['link']}\n" for c in checks)
+    finish(text, 0 if all(c["bucket"] == "pass" for c in checks) else 1)
+if args == ["pr", "view", pr, "--json", "statusCheckRollup"]:
+    rollup = [{"name": c["name"], "conclusion": c["state"], "detailsUrl": c["link"],
+               "workflowName": "ci"} for c in checks]
+    rollup += [{"name": name, "conclusion": "SUCCESS", "detailsUrl": "", "workflowName": "ci"}
+               for name in scenario["surface_extra"]]
+    finish(json.dumps({"statusCheckRollup": rollup}))
+if args == ["run", "view", run, "--json", "headSha,jobs"]:
+    if scenario["jobs"] is None:
+        finish("", 1, "HTTP 502: Bad Gateway\n")
+    finish(json.dumps({"headSha": scenario["head"], "jobs": scenario["jobs"]}))
+if args == ["run", "view", run, "--log-failed"]:
+    finish(scenario["second_log"] if state["shown"] else scenario["log"])
+if args == ["run", "rerun", run, "--failed"]:
+    state["notes_at_rerun"] = record_notes()
+    if scenario["rerun_exit"]:
+        finish("", scenario["rerun_exit"], "HTTP 403: rerun refused\n")
+    state["reruns"] += 1
+    finish()
+finish("", 1, "stand-in gh: unexpected call\n")
+'''
+
+
+def _job_link(run: str, job: str) -> str:
+    return f"{_REPEAT_REPO_URL}/actions/runs/{run}/job/{job}"
+
+
+def _red_gate_output(*entries: str, counts: str, before: tuple[str, ...] = ()) -> str:
+    """Text of a red gate run: progress, the short test summary, the final line."""
+    lines = ["== 4) Core structural tests (parallel if available) ==", "...F....", *before]
+    if entries:
+        lines += [_SUMMARY_HEAD, *entries]
+    lines.append(counts)
+    return "\n".join(lines) + "\n"
+
+
+def _red_gate(*entries: str, counts: str, **extra) -> dict:
+    return {"output": _red_gate_output(*entries, counts=counts), "exit": 1, **extra}
+
+
+_GREEN_GATE = {"output": "8 passed in 0.40s\n", "exit": 0}
+
+
+def _ci_log(*entries: str, counts: str) -> str:
+    """`gh run view --log-failed` text: job, step and timestamp before each line."""
+    body = ["Run ./tools/green_gate.sh", f"{_ESC}[31m...F....{_ESC}[0m", _SUMMARY_HEAD,
+            *entries, counts, "##[error]Process completed with exit code 1."]
+    lines = []
+    for index, text in enumerate(body):
+        bom = _BOM if index == 0 else ""
+        lines.append(f"green-gate\tRun green gate\t{bom}2026-12-25T20:{index:02d}:00.1234567Z {text}")
+    return "\n".join(lines) + "\n"
+
+
+def _required_checks(green_gate_state: str = "FAILURE", bucket: str = "fail", *,
+                     job: str = "222", test_red: bool = False) -> list[dict]:
+    return [
+        {"name": "green-gate", "state": green_gate_state, "bucket": bucket,
+         "link": _job_link(_REPEAT_RUN, job)},
+        {"name": "test", "state": "FAILURE" if test_red else "SUCCESS",
+         "bucket": "fail" if test_red else "pass", "link": _job_link("333", "444")},
+    ]
+
+
+def _run_jobs(*, second_job_red: bool = False, second_step_red: bool = False) -> list[dict]:
+    steps = [
+        {"number": 1, "name": "Set up job", "status": "completed", "conclusion": "success"},
+        {"number": 10, "name": "Run green gate", "status": "completed", "conclusion": "failure"},
+        {"number": 18, "name": "Post Set up Python", "status": "completed", "conclusion": "skipped"},
+    ]
+    if second_step_red:
+        steps.append({"number": 11, "name": "Upload report", "status": "completed",
+                      "conclusion": "failure"})
+    jobs = [{"databaseId": 222, "name": "green-gate", "status": "completed",
+             "conclusion": "failure", "steps": steps}]
+    if second_job_red:
+        jobs.append({"databaseId": 223, "name": "lint", "status": "completed",
+                     "conclusion": "failure", "steps": [dict(steps[1], name="Lint")]})
+    return jobs
+
+
+def _ci_scenario(head: str, *, second: str = "green", checks: list | None = None,
+                 jobs: list | None | str = "default", log: str | None = None,
+                 rerun_exit: int = 0, show_after: int = 1) -> dict:
+    second_green = second == "green"
+    return {
+        "pr": _REPEAT_PR, "run": _REPEAT_RUN, "head": head,
+        "checks": checks if checks is not None else _required_checks(),
+        "second_checks": _required_checks(
+            "SUCCESS" if second_green else "FAILURE", "pass" if second_green else "fail", job="555"),
+        "jobs": _run_jobs() if jobs == "default" else jobs,
+        "log": log if log is not None else _ci_log(
+            _UNCHANGED_FAILED, counts="===== 1 failed, 15569 passed in 1093.40s (0:18:13) ====="),
+        "second_log": _ci_log(
+            "FAILED tests/tools/test_unchanged.py::test_unchanged - AssertionError: second failure",
+            counts="===== 1 failed, 15569 passed in 1093.40s (0:18:13) ====="),
+        "rerun_exit": rerun_exit,
+        "show_after": show_after,
+        "surface_extra": [name for name in commit_mod.EXPECTED_PR_CHECK_SURFACE
+                          if name not in ("green-gate", "test")],
+    }
+
+
+@pytest.fixture
+def repeat_case(tmp_path, monkeypatch):
+    """Real Git fixture with a prefixed wave branch; the gate and gh are stand-ins.
+
+    Base ``dev`` holds three test files and the repository's ``tests`` link.
+    The wave branch changes one test file, renames another and adds a module.
+    ``origin/dev`` is a local ref and no remote exists, so nothing can be pushed.
+    """
+    for name in _REPEAT_SELECTORS:
+        monkeypatch.delenv(name, raising=False)
+    state = tmp_path / "state"
+    state.mkdir()
+    record = tmp_path / "bus" / "executors" / f"commit_executor_{_REPEAT_WAVE}.json"
+    record.parent.mkdir(parents=True)
+    launchers = {}
+    for name, source in (("gate", _GATE_STANDIN), ("gh", _GH_STANDIN)):
+        script = tmp_path / f"standin_{name}.py"
+        script.write_text(source.replace("@STATE@", repr(str(state))).replace("@RECORD@", repr(str(record))))
+        launchers[name] = f'exec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(script))} "$@"\n'
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text("#!/bin/sh\n" + launchers["gh"])
+    (bin_dir / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    git("checkout", "-q", "-b", "dev")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@t")
+    git("config", "diff.renames", "true")
+    tools = repo / "mu" / "tests" / "tools"
+    tools.mkdir(parents=True)
+    for stem, test in (("unchanged", "unchanged"), ("changed", "changed"),
+                       ("renamed_source", "renamed")):
+        (tools / f"test_{stem}.py").write_text(f"def test_{test}():\n    assert 2 + 2 == 4\n")
+    (repo / "tests").symlink_to("mu/tests")
+    hook = repo / "mu" / "tools" / "hooks" / "pre-push-fast"
+    hook.parent.mkdir(parents=True)
+    hook.write_text("#!/usr/bin/env bash\n" + launchers["gate"])
+    hook.chmod(0o755)
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("update-ref", "refs/remotes/origin/dev", "HEAD")
+    git("checkout", "-q", "-b", _REPEAT_BRANCH)
+    with (tools / "test_changed.py").open("a") as handle:
+        handle.write("# changed by the wave\n")
+    git("mv", "mu/tests/tools/test_renamed_source.py", "mu/tests/tools/test_renamed_target.py")
+    (repo / "widget.py").write_text("VALUE = 1\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "wave")
+    logs: list[str] = []
+
+    def write_record(steps, commit):
+        commit_mod.write_continuation_record(
+            record, handoff_sha="a" * 64, target_branch=_REPEAT_BRANCH, commit_sha=commit,
+            receipt_decision="COMMIT_GO", steps_completed=list(steps),
+            pr_number=_REPEAT_PR if "ensure_pr" in steps else None,
+        )
+
+    def run(*, steps=("git_commit",), commit=None, record_it=True):
+        commit = commit or git("rev-parse", "HEAD")
+        if record_it:
+            write_record(steps, commit)
+        result = {"commit_sha": commit, "receipt_decision": "COMMIT_GO",
+                  "handoff_sha": "a" * 64, "steps_completed": list(steps)}
+        if "ensure_pr" in steps:
+            result["pr_number"] = _REPEAT_PR
+        return commit_mod._run_post_commit_pipeline(  # ANTICHEAT_OK: drive the real post-commit pipeline; only the gate and GitHub are stand-ins.
+            handoff={"wave_id": _REPEAT_WAVE, "task_id": "[REPEAT-ONCE]"}, repo_root=repo,
+            result=result, target_branch=_REPEAT_BRANCH, base_branch="dev",
+            continuation_path=record, log=logs.append,
+        )
+
+    def gate(*plan):
+        (state / "gate_plan.json").write_text(json.dumps(list(plan)))
+
+    def gate_runs():
+        path = state / "gate_runs.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def ci(scenario):
+        (state / "gh_scenario.json").write_text(json.dumps(scenario))
+        (state / "gh_state.json").unlink(missing_ok=True)
+
+    def gh_calls():
+        path = state / "gh_calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def gh_state():
+        return json.loads((state / "gh_state.json").read_text())
+
+    def notes():
+        return json.loads(record.read_bytes()).get(commit_mod.RED_CHECK_REPEATS_KEY)
+
+    return SimpleNamespace(repo=repo, record=record, git=git, logs=logs, run=run, gate=gate,
+                           gate_runs=gate_runs, ci=ci, gh_calls=gh_calls, gh_state=gh_state,
+                           notes=notes, write_record=write_record)
+
+
+_CI_STEPS = ("git_commit", "run_pre_push_script", "git_push", "ensure_pr")
+
+
+class TestRedTestCheckRepeatsOnce:
+    """REPEAT ONCE: a red test check of files the branch leaves unchanged runs once more."""
+
+    @pytest.mark.parametrize("entry, counts", [
+        pytest.param(_UNCHANGED_FAILED, "1 failed, 7 passed in 0.42s", id="failing-test"),
+        pytest.param(_UNCHANGED_ERROR, "7 passed, 1 error in 0.42s", id="erroring-test"),
+    ])
+    def test_gate_red_in_unchanged_file_runs_once_more_then_goes_on(self, repeat_case, entry, counts):
+        head = repeat_case.git("rev-parse", "HEAD")
+        repeat_case.gate(_red_gate(entry, counts=counts), _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        note = {"check": "pre_push", "commit": head, "failing_tests": [entry]}
+        runs = repeat_case.gate_runs()
+        assert [run["notes"] for run in runs] == [None, [note]]
+        # The script went on: Step 11 passed and Step 12 was attempted (no remote exists).
+        assert outcome["step"] == "git_push", outcome
+        assert "run_pre_push_script" in outcome["steps_completed"]
+        # Step 11's checkpoint after the green repeat kept the note.
+        assert repeat_case.notes() == [note]
+        assert any(
+            f"Repeating the red local pre-push gate once for commit {head[:12]}" in message
+            and "tests/tools/test_unchanged.py::test_unchanged" in message
+            for message in repeat_case.logs
+        ), repeat_case.logs
+
+    def test_gate_red_twice_keeps_second_red_result_without_third_run(self, repeat_case):
+        head = repeat_case.git("rev-parse", "HEAD")
+        second = "FAILED tests/tools/test_unchanged.py::test_unchanged - AssertionError: second run"
+        repeat_case.gate(_red_gate(_UNCHANGED_FAILED, counts="1 failed, 7 passed in 0.42s"),
+                         _red_gate(second, counts="1 failed, 7 passed in 0.43s"),
+                         _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        assert outcome["status"] == "error"
+        assert outcome["step"] == "run_pre_push_script"
+        assert "AssertionError: second run" in outcome["errors"][0]
+        assert "AssertionError: flaky" not in outcome["errors"][0]
+        assert len(repeat_case.gate_runs()) == 2
+        assert repeat_case.notes() == [
+            {"check": "pre_push", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}]
+
+    @pytest.mark.parametrize("entries, counts", [
+        pytest.param(("FAILED tests/tools/test_changed.py::test_changed - AssertionError: x",),
+                     "1 failed, 7 passed in 0.42s", id="changed-file-through-tests-link"),
+        pytest.param(("FAILED mu/tests/tools/test_changed.py::test_changed - AssertionError: x",),
+                     "1 failed, 7 passed in 0.42s", id="changed-file-through-git-path"),
+        pytest.param((_UNCHANGED_FAILED,
+                      "ERROR tests/tools/test_changed.py::test_changed - RuntimeError: x"),
+                     "1 failed, 6 passed, 1 error in 0.42s", id="changed-beside-unchanged"),
+        pytest.param(("ERROR tests/tools/test_renamed_target.py::test_renamed - RuntimeError: x",),
+                     "7 passed, 1 error in 0.42s", id="renamed-file-new-name"),
+        pytest.param(("FAILED tests/tools/test_renamed_source.py::test_renamed - AssertionError: x",),
+                     "1 failed, 7 passed in 0.42s", id="renamed-file-old-name"),
+        pytest.param(("FAILED tests/tools/test_absent.py::test_absent - AssertionError: x",),
+                     "1 failed, 7 passed in 0.42s", id="file-not-in-the-repository"),
+    ])
+    def test_gate_red_in_changed_or_unknown_file_is_not_repeated(self, repeat_case, entries, counts):
+        repeat_case.gate(_red_gate(*entries, counts=counts), _GREEN_GATE)
+        repeat_case.write_record(("git_commit",), repeat_case.git("rev-parse", "HEAD"))
+        before = repeat_case.record.read_bytes()
+
+        outcome = repeat_case.run(record_it=False)
+
+        assert outcome["step"] == "run_pre_push_script"
+        assert len(repeat_case.gate_runs()) == 1
+        assert repeat_case.record.read_bytes() == before
+        assert any("Red local pre-push gate not repeated" in message for message in repeat_case.logs)
+
+    @pytest.mark.parametrize("output", [
+        pytest.param(_red_gate_output(_UNCHANGED_FAILED, counts="2 failed, 6 passed in 0.42s"),
+                     id="summary-counts-more-than-listed"),
+        pytest.param(_red_gate_output(
+            _UNCHANGED_FAILED, counts="2 failed, 6 passed in 0.42s",
+            before=("FAILED tests/tools/test_unchanged.py::test_other",)),
+            id="lookalike-line-outside-the-list"),
+        pytest.param(_red_gate_output(counts="1 failed, 7 passed in 0.42s"), id="names-none"),
+    ])
+    def test_gate_output_not_naming_every_failing_test_is_not_repeated(self, repeat_case, output):
+        repeat_case.gate({"output": output, "exit": 1}, _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        assert outcome["step"] == "run_pre_push_script"
+        assert len(repeat_case.gate_runs()) == 1
+        assert repeat_case.notes() is None
+
+    def test_gate_reaching_its_time_limit_is_not_repeated(self, repeat_case, monkeypatch):
+        monkeypatch.setattr(commit_mod, "PRE_PUSH_FAST_TIMEOUT_S", 2)
+        repeat_case.gate(_red_gate(_UNCHANGED_FAILED, counts="1 failed, 7 passed in 0.42s",
+                                   sleep=30), _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        assert outcome["step"] == "run_pre_push_script"
+        assert outcome["errors"] == ["pre-push-fast timed out"]
+        assert len(repeat_case.gate_runs()) == 1
+        assert repeat_case.notes() is None
+
+    @pytest.mark.parametrize("fault", ["missing", "unreadable", "unwritable"])
+    def test_gate_not_repeated_without_a_writable_continuation_record(self, repeat_case, fault):
+        red = _red_gate(_UNCHANGED_FAILED, counts="1 failed, 7 passed in 0.42s",
+                        corrupt_record=fault == "unreadable")
+        repeat_case.gate(red, _GREEN_GATE)
+        if fault != "missing":
+            repeat_case.write_record(("git_commit",), repeat_case.git("rev-parse", "HEAD"))
+        before = repeat_case.record.read_bytes() if fault == "unwritable" else None
+        if fault == "unwritable":
+            repeat_case.record.parent.chmod(0o555)
+        try:
+            outcome = repeat_case.run(record_it=False)
+        finally:
+            repeat_case.record.parent.chmod(0o755)
+
+        assert outcome["step"] == "run_pre_push_script"
+        assert len(repeat_case.gate_runs()) == 1
+        if fault == "missing":
+            assert not repeat_case.record.exists()
+        elif fault == "unreadable":
+            assert repeat_case.record.read_text() == "{not json"
+        else:
+            assert repeat_case.record.read_bytes() == before
+            assert any("could not be written" in message for message in repeat_case.logs)
+
+    def test_restart_on_same_commit_does_not_repeat_again_but_ci_and_new_commit_do(self, repeat_case):
+        head = repeat_case.git("rev-parse", "HEAD")
+        red = _red_gate(_UNCHANGED_FAILED, counts="1 failed, 7 passed in 0.42s")
+        repeat_case.gate(red, red, red, red, _GREEN_GATE)
+        gate_note = {"check": "pre_push", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}
+
+        first = repeat_case.run()
+        restarted = repeat_case.run()
+
+        assert first["step"] == restarted["step"] == "run_pre_push_script"
+        assert len(repeat_case.gate_runs()) == 3  # two runs, then one after the restart
+        assert repeat_case.notes() == [gate_note]
+
+        # The other check has its own repeat on the same commit.
+        repeat_case.ci(_ci_scenario(head))
+        ci_outcome = repeat_case.run(steps=_CI_STEPS)
+        ci_note = {"check": "ci", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}
+        assert "wait_ci" in ci_outcome["steps_completed"], ci_outcome
+        assert repeat_case.notes() == [gate_note, ci_note]
+
+        # A new commit has its own repeat of the gate.
+        (repeat_case.repo / "widget.py").write_text("VALUE = 2\n")
+        repeat_case.git("commit", "-q", "-am", "follow-up")
+        new_head = repeat_case.git("rev-parse", "HEAD")
+        new_outcome = repeat_case.run(commit=new_head)
+        assert new_outcome["step"] == "git_push", new_outcome
+        assert len(repeat_case.gate_runs()) == 5
+        assert repeat_case.notes() == [gate_note, ci_note, {
+            "check": "pre_push", "commit": new_head, "failing_tests": [_UNCHANGED_FAILED]}]
+
+    def test_ci_red_in_unchanged_file_reruns_failed_job_once_then_goes_on(self, repeat_case, monkeypatch):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        head = repeat_case.git("rev-parse", "HEAD")
+        # GitHub keeps showing the old red job for two more answers after the rerun.
+        repeat_case.ci(_ci_scenario(head, show_after=3))
+
+        outcome = repeat_case.run(steps=_CI_STEPS)
+
+        note = {"check": "ci", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}
+        calls = repeat_case.gh_calls()
+        assert calls.count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        state = repeat_case.gh_state()
+        assert state["notes_at_rerun"] == [note]  # noted before GitHub was asked
+        assert state["polls"] == 3
+        # The old red result was not taken for the new one: the second wait saw green.
+        assert "wait_ci" in outcome["steps_completed"], outcome
+        assert outcome["errors"] == ["Cannot determine repo owner/name from git remote"]
+        assert repeat_case.notes() == [note]
+        assert any(
+            f"Repeating the red required CI check once for commit {head[:12]}" in message
+            and "tests/tools/test_unchanged.py::test_unchanged" in message
+            for message in repeat_case.logs
+        ), repeat_case.logs
+
+    def test_ci_red_twice_keeps_second_failure_with_one_rerun(self, repeat_case):
+        head = repeat_case.git("rev-parse", "HEAD")
+        repeat_case.ci(_ci_scenario(head, second="red"))
+
+        outcome = repeat_case.run(steps=_CI_STEPS)
+
+        assert outcome["step"] == "wait_ci"
+        assert outcome["failure_class"] == "test_failure"
+        assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "555")
+        assert "second failure" in outcome["ci_failures"][0]["excerpt"]
+        assert repeat_case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        assert repeat_case.notes() == [
+            {"check": "ci", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}]
+
+    @pytest.mark.parametrize("variant", [
+        "cancelled", "timed-out", "second-required-check-red", "second-job-red",
+        "second-step-red", "job-list-unreadable", "failing-test-in-changed-file",
+        "record-missing", "run-tested-another-commit",
+    ])
+    def test_ci_red_outside_the_rules_is_not_rerun(self, repeat_case, variant):
+        head = repeat_case.git("rev-parse", "HEAD")
+        scenario = _ci_scenario("f" * 40 if variant == "run-tested-another-commit" else head, **{
+            "cancelled": {"checks": _required_checks("CANCELLED", "cancel")},
+            "timed-out": {"checks": _required_checks("TIMED_OUT", "fail")},
+            "second-required-check-red": {"checks": _required_checks(test_red=True)},
+            "second-job-red": {"jobs": _run_jobs(second_job_red=True)},
+            "second-step-red": {"jobs": _run_jobs(second_step_red=True)},
+            "job-list-unreadable": {"jobs": None},
+            "failing-test-in-changed-file": {"log": _ci_log(
+                "FAILED tests/tools/test_changed.py::test_changed - AssertionError: x",
+                counts="===== 1 failed, 15569 passed in 1093.40s (0:18:13) =====")},
+            "record-missing": {},
+            "run-tested-another-commit": {},
+        }[variant])
+        repeat_case.ci(scenario)
+        repeat_case.write_record(_CI_STEPS, head)
+        if variant == "record-missing":
+            repeat_case.record.unlink()
+        before = repeat_case.record.read_bytes() if repeat_case.record.exists() else None
+
+        outcome = repeat_case.run(steps=_CI_STEPS, record_it=False)
+
+        assert outcome["step"] == "wait_ci"
+        assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "222")
+        assert not any(call[:2] == ["run", "rerun"] for call in repeat_case.gh_calls())
+        if before is None:
+            assert not repeat_case.record.exists()
+        else:
+            assert repeat_case.notes() is None
+
+    @pytest.mark.parametrize("variant", ["rerun-refused", "new-job-not-shown"])
+    def test_ci_rerun_refused_or_not_shown_keeps_first_result(self, repeat_case, monkeypatch, variant):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_TIMEOUT_S", 0)
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        head = repeat_case.git("rev-parse", "HEAD")
+        repeat_case.ci(_ci_scenario(
+            head, rerun_exit=1 if variant == "rerun-refused" else 0, show_after=10 ** 6))
+
+        outcome = repeat_case.run(steps=_CI_STEPS)
+
+        assert outcome["step"] == "wait_ci"
+        assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "222")
+        assert repeat_case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        # Noted before GitHub was asked; the note is no green result.
+        assert repeat_case.gh_state()["notes_at_rerun"] == [
+            {"check": "ci", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}]
+        assert "wait_ci" not in outcome["steps_completed"]
+
+
+_LANDING_GATE_NOTE = {"check": "pre_push", "commit": "c" * 40, "failing_tests": [_UNCHANGED_FAILED]}
+_LANDING_CI_NOTE = {"check": "ci", "commit": "d" * 40, "failing_tests": [_UNCHANGED_ERROR]}
+
+
+@pytest.mark.parametrize("notes", [
+    pytest.param([], id="no-repeat"),
+    pytest.param([_LANDING_GATE_NOTE], id="gate-repeat"),
+    pytest.param([_LANDING_GATE_NOTE, _LANDING_CI_NOTE], id="repeat-of-each-check"),
+])
+def test_landing_result_lists_red_check_repeat_notes(merged_closeout_case, monkeypatch, notes):
+    for name in _REPEAT_SELECTORS:
+        monkeypatch.delenv(name, raising=False)
+    case = merged_closeout_case(executor=commit_mod, reentry=True)
+    if notes:
+        case.continuation.write_text(json.dumps(
+            {"retained": "continuation", commit_mod.RED_CHECK_REPEATS_KEY: notes}) + "\n")
+
+    outcome = case.run()
+
+    assert outcome["status"] == "success", outcome
+    assert not case.continuation.exists()  # the record is removed after the merge
+    closeout = json.loads(Path(outcome["durable_closeout_path"]).read_bytes())
+    if notes:
+        assert outcome[commit_mod.RED_CHECK_REPEATS_KEY] == notes
+        assert closeout["result"][commit_mod.RED_CHECK_REPEATS_KEY] == notes
+    else:
+        assert commit_mod.RED_CHECK_REPEATS_KEY not in outcome
+        assert commit_mod.RED_CHECK_REPEATS_KEY not in closeout["result"]

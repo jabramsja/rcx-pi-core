@@ -35,8 +35,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1137,3 +1140,135 @@ class TestEntrypointReceiptChainGate:
 
         assert result["status"] == "success"
         assert recorded["continuation_path"] == record_path
+
+
+# ───────── landing command: a prefixed pipeline branch through the real wrapper ─────────
+
+_LAND_SELECTORS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS")
+# Stand-in gh: answers exactly the planned argument lists and records one JSON
+# record for each call; any other call fails.
+_LAND_GH_STANDIN = r'''
+import json
+import pathlib
+import sys
+
+state = pathlib.Path(@STATE@)
+args = sys.argv[1:]
+with (state / "gh_calls.jsonl").open("a") as handle:
+    handle.write(json.dumps(args) + "\n")
+answers = json.loads((state / "gh_answers.json").read_text())
+key = json.dumps(args)
+if key not in answers:
+    sys.stderr.write("stand-in gh: unexpected call\n")
+    sys.exit(1)
+sys.stdout.write(answers[key])
+'''
+
+
+class TestLandStrandedPrefixedPipelineBranch:
+    """``--land-stranded`` hands the merge phase the authorizing record's wave id.
+
+    Pipeline branches carry a prefix and a slash; the PR lifecycle record
+    refuses such a value as a wave id. This runs the REAL merge-phase wrapper
+    and the REAL lifecycle record for a prefixed branch. GitHub and the CI wait
+    are stand-ins; Git is real.
+    """
+
+    def test_prefixed_branch_reaches_ci_wait_under_record_wave_id(self, tmp_path, monkeypatch):
+        for name in _LAND_SELECTORS:
+            monkeypatch.delenv(name, raising=False)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=repo, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q")
+        git("checkout", "-q", "-b", "dev")
+        git("config", "user.name", "t")
+        git("config", "user.email", "t@t")
+        (repo / "base.txt").write_text("base\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        branch = "jabramsja/approved-wave"
+        git("checkout", "-q", "-b", branch)
+        (repo / "wave.txt").write_text("wave\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "wave")
+        head = git("rev-parse", "HEAD")
+        git("checkout", "-q", "dev")
+        record = _write_receipt_chain(
+            repo, wave_id="approved-wave", target_branch=branch, pr_number="1361",
+            commit_sha=head,
+        )
+        state = tmp_path / "state"
+        state.mkdir()
+        (state / "gh_answers.json").write_text(json.dumps({
+            json.dumps(["pr", "view", "1361", "--json", "headRefName,headRefOid"]):
+                json.dumps({"headRefName": branch, "headRefOid": head}),
+            json.dumps(["pr", "view", "1361", "--json", "mergeable,mergeStateStatus"]):
+                json.dumps({"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}),
+        }))
+        script = tmp_path / "standin_gh.py"
+        script.write_text(_LAND_GH_STANDIN.replace("@STATE@", repr(str(state))))
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(script))} "$@"\n')
+        (bin_dir / "gh").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        ci_waits: list = []
+
+        def ci_stop(repo_root, **kwargs):
+            ci_waits.append((repo_root, kwargs.get("base_branch")))
+            return {"status": "error", "step": "wait_ci", "errors": ["stand-in CI stop"],
+                    "steps_completed": kwargs["result"]["steps_completed"]}
+
+        monkeypatch.setattr(commit_mod, "_wait_for_pr_ci", ci_stop)
+        logs: list = []
+
+        result = commit_mod.land_stranded_pr(repo, "1361", base_branch="dev", log=logs.append)
+
+        assert result["status"] == "error" and result["step"] == "wait_ci", result
+        assert ci_waits == [(repo, "dev")]
+        lifecycle_dir = repo / ".git" / "rcx_pr_lifecycle" / "pr-1361"
+        observations = [json.loads(path.read_bytes()) for path in lifecycle_dir.glob("*.json")]
+        assert {observation["state"] for observation in observations} == {"PENDING", "STOPPED"}
+        for observation in observations:
+            assert observation["owner"]["wave_id"] == "approved-wave"
+            assert observation["owner"]["task_id"] == "land-stranded-pr-1361"
+            assert (observation["number"], observation["branch"], observation["head"]) == (
+                1361, branch, head)
+        assert result["pr_lifecycle"]["owner"]["wave_id"] == "approved-wave"
+        assert git("rev-parse", "--abbrev-ref", "HEAD") == branch
+        assert record.exists()  # only a successful merge clears the authorizing record
+        calls = [json.loads(line) for line in (state / "gh_calls.jsonl").read_text().splitlines()]
+        assert calls[0] == ["pr", "view", "1361", "--json", "headRefName,headRefOid"]
+        assert {tuple(call) for call in calls[1:]} == {
+            ("pr", "view", "1361", "--json", "mergeable,mergeStateStatus")}
+
+    def test_record_not_named_for_a_wave_id_fails_closed_before_fetch(self, tmp_path):
+        _write_receipt_chain(
+            tmp_path, wave_id="Wave_X", target_branch="jabramsja/approved-wave",
+            pr_number="1361", commit_sha="abc1234",
+        )
+        calls: list = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return _gh(stdout='{"headRefName":"jabramsja/approved-wave","headRefOid":"abc1234"}')
+            return _gh()
+
+        with patch.object(commit_mod.subprocess, "run", side_effect=fake_run), patch.object(
+            commit_mod, "_run_post_commit_pipeline", return_value={"status": "success"}
+        ) as pcp:
+            result = commit_mod.land_stranded_pr(tmp_path, "1361", base_branch="dev", log=None)
+
+        assert result["status"] == "error"
+        assert result["step"] == "authority"
+        assert "commit_executor_Wave_X.json" in result["errors"][0]
+        assert pcp.called is False
+        for verb in ("fetch", "checkout", "merge", "push", "commit"):
+            assert not any(c[:2] == ["git", verb] for c in calls), verb
