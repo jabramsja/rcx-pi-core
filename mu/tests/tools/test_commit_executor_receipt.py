@@ -137,7 +137,10 @@ def test_validation_schedule_survives_builder_and_fresh_commit_dispatch(tmp_path
     code = (
         f"import sys;sys.path.insert(0,{str(REPO_ROOT / 'mu/tools/executors')!r});"
         "from pathlib import Path;from executor_dispatch import admit_executor_validation_budget;"
-        f"print(admit_executor_validation_budget({command!r},Path({str(repo)!r}),3600).encode())")
+        # The fixture has no executor config: the dispatcher passes the
+        # fallback commit-executor limit (OUTER LIMIT).
+        f"print(admit_executor_validation_budget({command!r},Path({str(repo)!r}),"
+        f"{common.DEFAULT_EXECUTOR_CONFIG['timeouts']['commit_executor']}).encode())")
     env = os.environ.copy()
     env.pop(common.VALIDATION_SCHEDULE_ENV)
     env.pop(common.NATIVE_STAGE_BUDGET_ENV, None)
@@ -11643,10 +11646,14 @@ sys.exit(step.get("exit", 0))
 # Stand-in gh: answers the CI wait from a scenario. GitHub's rerun of failed
 # jobs flips nothing by itself; the new job shows only once the required-check
 # list has been asked for it ``show_after`` times, and until then every answer
-# is the old red one.
+# is the old red one, or the scenario's ``interim_checks`` when it has them.
+# A ``head`` given as a Git directory and ref names the commit last pushed to
+# the pull request's branch.
 _GH_STANDIN = r'''
 import json
+import os
 import pathlib
+import subprocess
 import sys
 
 state_dir = pathlib.Path(@STATE@)
@@ -11689,6 +11696,8 @@ if args == ["pr", "checks", pr, "--required", "--json", "name,state,bucket,link"
         if state["polls"] >= scenario["show_after"]:
             state["shown"] = True
             checks = scenario["second_checks"]
+        elif scenario.get("interim_checks") is not None:
+            checks = scenario["interim_checks"]
     finish(json.dumps(checks))
 if args == ["pr", "checks", pr, "--required", "--json", "name,state,bucket"]:
     finish(json.dumps([{key: check[key] for key in ("name", "state", "bucket")} for check in checks]))
@@ -11704,7 +11713,14 @@ if args == ["pr", "view", pr, "--json", "statusCheckRollup"]:
 if args == ["run", "view", run, "--json", "headSha,jobs"]:
     if scenario["jobs"] is None:
         finish("", 1, "HTTP 502: Bad Gateway\n")
-    finish(json.dumps({"headSha": scenario["head"], "jobs": scenario["jobs"]}))
+    head = scenario["head"]
+    if isinstance(head, dict):
+        child_env = {key: value for key, value in os.environ.items()
+                     if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS")}
+        head = subprocess.run(
+            ["git", "--git-dir", head["git_dir"], "rev-parse", "--verify", head["ref"]],
+            capture_output=True, text=True, check=True, env=child_env).stdout.strip()
+    finish(json.dumps({"headSha": head, "jobs": scenario["jobs"]}))
 if args == ["run", "view", run, "--log-failed"]:
     finish(scenario["second_log"] if state["shown"] else scenario["log"])
 if args == ["run", "rerun", run, "--failed"]:
@@ -11792,12 +11808,14 @@ def _run_jobs(*, second_job_red: bool = False, second_step_red: bool = False) ->
     return jobs
 
 
-def _ci_scenario(head: str, *, second: str = "green", checks: list | None = None,
+def _ci_scenario(head: str | dict, *, second: str = "green", checks: list | None = None,
                  jobs: list | None | str = "default", log: str | None = None,
-                 rerun_exit: int = 0, show_after: int = 1) -> dict:
+                 rerun_exit: int = 0, show_after: int = 1,
+                 interim: list | None = None) -> dict:
     second_green = second == "green"
     return {
         "pr": _REPEAT_PR, "run": _REPEAT_RUN, "head": head,
+        "interim_checks": interim,
         "checks": checks if checks is not None else _required_checks(),
         "second_checks": _required_checks(
             "SUCCESS" if second_green else "FAILURE", "pass" if second_green else "fail", job="555"),
@@ -12169,6 +12187,394 @@ class TestRedTestCheckRepeatsOnce:
         assert repeat_case.gh_state()["notes_at_rerun"] == [
             {"check": "ci", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}]
         assert "wait_ci" not in outcome["steps_completed"]
+
+
+def _interim_checks(kind: str) -> list[dict]:
+    """GitHub's required checks for a moment after the rerun, before its new job shows."""
+    link = "" if kind == "no-job-link" else _job_link("999", "777")
+    return [
+        {"name": "green-gate", "state": "PENDING", "bucket": "pending", "link": link},
+        {"name": "test", "state": "SUCCESS", "bucket": "pass", "link": _job_link("333", "444")},
+    ]
+
+
+class TestRedCheckRepeatOnTheWavesFirstCommit:
+    """REPAIR ROUND CHECKS (e) and (f) on the wave's first commit."""
+
+    @pytest.mark.parametrize("interim", ["no-job-link", "other-run-job-link"])
+    def test_ci_rerun_waits_past_a_check_without_a_new_job_of_the_rerun_run(
+            self, repeat_case, monkeypatch, interim):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        head = repeat_case.git("rev-parse", "HEAD")
+        # For two answers after the rerun GitHub shows the check without a new job of run 111.
+        repeat_case.ci(_ci_scenario(head, show_after=3, interim=_interim_checks(interim)))
+
+        outcome = repeat_case.run(steps=_CI_STEPS)
+
+        assert repeat_case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        assert repeat_case.gh_state()["polls"] == 3
+        # The second wait saw the new green job and Step 14 went on.
+        assert "wait_ci" in outcome["steps_completed"], outcome
+        assert outcome["errors"] == ["Cannot determine repo owner/name from git remote"]
+        assert any(
+            f"GitHub started the failed job of required check green-gate again (run {_REPEAT_RUN})"
+            in message for message in repeat_case.logs
+        ), repeat_case.logs
+
+    @pytest.mark.parametrize("interim", ["no-job-link", "other-run-job-link"])
+    def test_ci_rerun_without_a_new_job_of_the_rerun_run_in_time_keeps_first_result(
+            self, repeat_case, monkeypatch, interim):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_TIMEOUT_S", 0)
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        head = repeat_case.git("rev-parse", "HEAD")
+        repeat_case.ci(_ci_scenario(head, show_after=10 ** 6, interim=_interim_checks(interim)))
+
+        outcome = repeat_case.run(steps=_CI_STEPS)
+
+        assert outcome["step"] == "wait_ci"
+        assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "222")
+        assert "wait_ci" not in outcome["steps_completed"]
+        calls = repeat_case.gh_calls()
+        # The first result stands: no second wait after the rerun.
+        rerun_at = calls.index(["run", "rerun", _REPEAT_RUN, "--failed"])
+        assert ["pr", "checks", _REPEAT_PR, "--required"] not in calls[rerun_at + 1:]
+        assert any(
+            "GitHub did not show a new job for required check green-gate within 0s" in message
+            for message in repeat_case.logs
+        ), repeat_case.logs
+        assert not any("GitHub started the failed job" in message for message in repeat_case.logs)
+
+    @pytest.mark.parametrize("check", ["pre_push", "ci"])
+    def test_red_check_with_its_repeat_noted_says_the_repeat_is_used_up(self, repeat_case, check):
+        head = repeat_case.git("rev-parse", "HEAD")
+        steps = ("git_commit",) if check == "pre_push" else _CI_STEPS
+        note = {"check": check, "commit": head, "failing_tests": [_UNCHANGED_FAILED]}
+        repeat_case.write_record(steps, head)
+        saved = json.loads(repeat_case.record.read_bytes())
+        repeat_case.record.write_text(json.dumps({**saved, commit_mod.RED_CHECK_REPEATS_KEY: [note]}))
+        repeat_case.gate(_red_gate(_UNCHANGED_FAILED, counts="1 failed, 7 passed in 0.42s"), _GREEN_GATE)
+        repeat_case.ci(_ci_scenario(head))
+
+        outcome = repeat_case.run(steps=steps, record_it=False)
+
+        label = "local pre-push gate" if check == "pre_push" else "required CI check"
+        assert (f"Red {label} not repeated: the one repeat for commit {head[:12]} is used up"
+                in repeat_case.logs), repeat_case.logs
+        assert not any("already ran" in message for message in repeat_case.logs)
+        assert repeat_case.notes() == [note]
+        if check == "pre_push":
+            assert outcome["step"] == "run_pre_push_script"
+            assert len(repeat_case.gate_runs()) == 1
+        else:
+            assert outcome["step"] == "wait_ci"
+            assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "222")
+            assert not any(call[:2] == ["run", "rerun"] for call in repeat_case.gh_calls())
+
+
+# ── Red test check in a bot-finding repair round ─────────────────────────────
+#
+# A repair round of Step 15 commits the agent's repair, runs the local pre-push
+# gate on it, pushes it and waits for the required CI checks. The repair commit
+# is a commit of its own, so each of the two checks has at most one repeat.
+# These regressions drive the real repair round on the REPEAT ONCE fixture with
+# a bare origin: the agent, the gate and GitHub are stand-ins, Git is real. A
+# round whose gate and CI wait went on asks for the review state next, and the
+# stand-in review query stops it there.
+
+_REPAIR_STEPS = ("git_commit", "run_pre_push_script", "git_push", "ensure_pr", "wait_ci")
+_REPAIR_PATH = "widget.py"
+_RED_ONCE_COUNTS = "1 failed, 7 passed in 0.42s"
+
+
+class _ReachedReviewLook(Exception):
+    """The repair round asked for the review state after its gate and its CI wait."""
+
+
+def _green_required_checks() -> list[dict]:
+    return _required_checks("SUCCESS", "pass")
+
+
+@pytest.fixture
+def repair_case(repeat_case, tmp_path, monkeypatch):
+    """REPEAT ONCE fixture plus a bare origin, the committed adapter choice and a stand-in agent.
+
+    The agent appends a line to the file of the finding it is given. Both
+    repositories keep Git's automatic maintenance off in their own
+    configuration, because the receive-pack of a push to a local path does not
+    get the test environment's Git settings.
+    """
+    repo = repeat_case.repo
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+    for directory in (repo, origin):
+        for key, value in (("gc.auto", "0"), ("maintenance.auto", "false"),
+                           ("receive.autogc", "false")):
+            subprocess.run(["git", "config", key, value], cwd=directory, check=True,
+                           capture_output=True)
+    config = repo / "mu" / "tools" / "executors" / "executor_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"role_agents": {"implementer": "codex", "reviewer": "codex"},
+                                  "backends": {"bot_remediation": "codex"}}) + "\n")
+    repeat_case.git("add", "-A")
+    repeat_case.git("commit", "-q", "-m", "executor config")
+    repeat_case.git("remote", "add", "origin", str(origin))
+    repeat_case.git("push", "-q", "origin", "dev", _REPEAT_BRANCH)
+    first_head = repeat_case.git("rev-parse", "HEAD")
+    pushed_ref = {"git_dir": str(origin), "ref": f"refs/heads/{_REPEAT_BRANCH}"}
+    bridge_config = tmp_path / "bridge_config.json"
+    bridge_config.write_text("{}")
+    handed: list[dict] = []
+    prompts: list[str] = []
+
+    def run_adapter(spec, *, prompt_text, repo_root, **_kwargs):
+        prompts.append(prompt_text)
+        for finding in handed:
+            with (Path(repo_root) / finding["path"]).open("a") as handle:
+                handle.write("# repaired\n")
+
+    adapter = SimpleNamespace(name="bot_remediation", cmd=["true"], prompt_via_stdin=False,
+                              env={}, mode="adapter")
+    monkeypatch.setattr(commit_mod, "_bridge_adapters", SimpleNamespace(
+        BridgeAdapterError=RuntimeError, load_bridge_config=lambda _path: {},
+        get_adapter=lambda _config, _name: adapter,
+        AdapterSpec=lambda **fields: SimpleNamespace(**fields), run_adapter=run_adapter))
+    monkeypatch.setattr(commit_mod, "bridge_config_path", lambda *_a, **_k: bridge_config)
+    monkeypatch.setattr(commit_mod, "ensure_bot_remediation_tracker_followup",
+                        lambda *_a, **_k: {"updated": False, "errors": []})
+    monkeypatch.setattr(commit_mod, "_run_bot_remediation_staged_test_gate",
+                        lambda *_a, **_k: {"passed": True})
+    monkeypatch.setattr(commit_mod, "_mint_bot_remediation_receipt",
+                        lambda **_k: tmp_path / "bot_receipt.json")
+
+    def reached_review_look(*_args, **_kwargs):
+        raise _ReachedReviewLook
+
+    monkeypatch.setattr(commit_mod, "_query_pr_review_state", reached_review_look)
+
+    def run(path: str = _REPAIR_PATH):
+        handed[:] = [{"path": path, "line": 1, "body": f"**P1** {path} needs a repair",
+                      "thread_id": "PRRT_repair"}]
+        repeat_case.write_record(_REPAIR_STEPS, first_head)
+        result = {"commit_sha": first_head, "receipt_decision": "COMMIT_GO",
+                  "handoff_sha": "a" * 64, "steps_completed": list(_REPAIR_STEPS),
+                  "pr_number": _REPEAT_PR}
+        return commit_mod._attempt_bot_finding_remediation(  # ANTICHEAT_OK: drive the real repair round; only the agent, the gate and GitHub are stand-ins.
+            list(handed), repo_root=repo, repo_owner="acme", repo_name="widgets",
+            pr_number=_REPEAT_PR, target_branch=_REPEAT_BRANCH, base_branch="dev",
+            head_sha=first_head, wave_id=_REPEAT_WAVE, continuation_path=repeat_case.record,
+            result=result, log=repeat_case.logs.append,
+        )
+
+    def pushed() -> str:
+        return subprocess.run(
+            ["git", "--git-dir", str(origin), "rev-parse", "--verify", pushed_ref["ref"]],
+            check=True, capture_output=True, text=True).stdout.strip()
+
+    return SimpleNamespace(case=repeat_case, run=run, first_head=first_head,
+                           pushed_ref=pushed_ref, pushed=pushed, prompts=prompts)
+
+
+class TestRepairRoundRedCheckRepeatsOnce:
+    """REPAIR ROUND CHECKS: the gate and the CI wait of a repair round follow REPEAT ONCE."""
+
+    def test_round_gate_red_in_unchanged_file_runs_once_more_then_pushes_and_goes_on(self, repair_case):
+        case = repair_case.case
+        case.gate(_red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS), _GREEN_GATE)
+        case.ci(_ci_scenario(repair_case.pushed_ref, checks=_green_required_checks()))
+
+        with pytest.raises(_ReachedReviewLook):
+            repair_case.run()
+
+        repair = case.git("rev-parse", "HEAD")
+        assert repair != repair_case.first_head
+        assert repair_case.pushed() == repair  # the round pushed its commit
+        note = {"check": "pre_push", "commit": repair, "failing_tests": [_UNCHANGED_FAILED]}
+        assert [run["notes"] for run in case.gate_runs()] == [None, [note]]
+        assert case.notes() == [note]
+        assert any(
+            f"Repeating the red local pre-push gate once for commit {repair[:12]}" in message
+            and "tests/tools/test_unchanged.py::test_unchanged" in message
+            for message in case.logs
+        ), case.logs
+        assert f"Step 15: CI passed on remediation commit {repair[:8]}" in case.logs
+
+    def test_round_ci_red_in_unchanged_file_reruns_failed_job_once_then_goes_on(
+            self, repair_case, monkeypatch):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        case = repair_case.case
+        case.gate(_GREEN_GATE)
+        # GitHub keeps showing the old red job for one more answer after the rerun.
+        case.ci(_ci_scenario(repair_case.pushed_ref, show_after=2))
+
+        with pytest.raises(_ReachedReviewLook):
+            repair_case.run()
+
+        repair = case.git("rev-parse", "HEAD")
+        assert repair_case.pushed() == repair
+        note = {"check": "ci", "commit": repair, "failing_tests": [_UNCHANGED_FAILED]}
+        assert case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        state = case.gh_state()
+        assert state["notes_at_rerun"] == [note]  # noted before GitHub was asked
+        assert state["polls"] == 2
+        assert case.notes() == [note]
+        assert len(case.gate_runs()) == 1
+        assert any(
+            f"Repeating the red required CI check once for commit {repair[:12]}" in message
+            for message in case.logs
+        ), case.logs
+        assert f"Step 15: CI passed on remediation commit {repair[:8]}" in case.logs
+
+    def test_round_gate_red_twice_keeps_second_failure_without_third_run(self, repair_case):
+        case = repair_case.case
+        second = "FAILED tests/tools/test_unchanged.py::test_unchanged - AssertionError: second run"
+        case.gate(_red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS),
+                  _red_gate(second, counts="1 failed, 7 passed in 0.43s"), _GREEN_GATE)
+        case.ci(_ci_scenario(repair_case.pushed_ref, checks=_green_required_checks()))
+
+        outcome = repair_case.run()
+
+        repair = case.git("rev-parse", "HEAD")
+        assert outcome["status"] == "bot_findings_pending"
+        assert outcome["remediation_rounds_attempted"] == 1
+        assert outcome["bot_remediation_pre_push"]["passed"] is False
+        assert "AssertionError: second run" in outcome["errors"][0]
+        assert "AssertionError: flaky" not in outcome["errors"][0]
+        assert len(case.gate_runs()) == 2
+        assert case.notes() == [
+            {"check": "pre_push", "commit": repair, "failing_tests": [_UNCHANGED_FAILED]}]
+        assert repair_case.pushed() == repair_case.first_head  # nothing was pushed
+        assert case.gh_calls() == []
+
+    def test_round_ci_red_twice_keeps_second_failure_with_one_rerun(self, repair_case, monkeypatch):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        case = repair_case.case
+        case.gate(_GREEN_GATE)
+        case.ci(_ci_scenario(repair_case.pushed_ref, second="red"))
+
+        outcome = repair_case.run()
+
+        repair = case.git("rev-parse", "HEAD")
+        assert outcome["status"] == "bot_findings_pending"
+        assert outcome["remediation_rounds_attempted"] == 1
+        assert outcome["ci_failure"], outcome
+        calls = case.gh_calls()
+        assert calls.count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        # The result is the second wait's: it saw the rerun's new red job and read its log.
+        assert case.gh_state()["shown"] is True
+        rerun_at = calls.index(["run", "rerun", _REPEAT_RUN, "--failed"])
+        assert ["run", "view", _REPEAT_RUN, "--log-failed"] in calls[rerun_at + 1:]
+        assert any(
+            "CI did not pass after remediation round 1" in message for message in case.logs
+        ), case.logs
+        assert case.notes() == [
+            {"check": "ci", "commit": repair, "failing_tests": [_UNCHANGED_FAILED]}]
+
+    @pytest.mark.parametrize("check", ["pre_push", "ci"])
+    def test_round_red_test_in_a_file_the_repair_commit_changes_is_not_repeated(
+            self, repair_case, check):
+        case = repair_case.case
+        red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS)
+        case.gate(*((red, _GREEN_GATE) if check == "pre_push" else (_GREEN_GATE,)))
+        case.ci(_ci_scenario(repair_case.pushed_ref))
+
+        # The finding is in the test file the wave left unchanged; the repair commit changes it.
+        outcome = repair_case.run(path="mu/tests/tools/test_unchanged.py")
+
+        label = "local pre-push gate" if check == "pre_push" else "required CI check"
+        assert outcome["status"] == "bot_findings_pending"
+        assert case.notes() is None
+        assert any(
+            f"Red {label} not repeated: a failing test is in a file the branch changes" in message
+            for message in case.logs
+        ), case.logs
+        if check == "pre_push":
+            assert len(case.gate_runs()) == 1
+            assert outcome["bot_remediation_pre_push"]["passed"] is False
+        else:
+            assert not any(call[:2] == ["run", "rerun"] for call in case.gh_calls())
+            assert outcome["ci_failure"], outcome
+
+    @pytest.mark.parametrize("interim", ["no-job-link", "other-run-job-link"])
+    def test_round_ci_rerun_waits_past_a_check_without_a_new_job_of_the_rerun_run(
+            self, repair_case, monkeypatch, interim):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        case = repair_case.case
+        case.gate(_GREEN_GATE)
+        case.ci(_ci_scenario(repair_case.pushed_ref, show_after=3, interim=_interim_checks(interim)))
+
+        with pytest.raises(_ReachedReviewLook):
+            repair_case.run()
+
+        assert case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        assert case.gh_state()["polls"] == 3
+        assert any(
+            "Step 15 remediation round 1: GitHub started the failed job of required check "
+            f"green-gate again (run {_REPEAT_RUN})" in message for message in case.logs
+        ), case.logs
+
+    @pytest.mark.parametrize("interim", ["no-job-link", "other-run-job-link"])
+    def test_round_ci_rerun_without_a_new_job_in_time_keeps_first_result(
+            self, repair_case, monkeypatch, interim):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_TIMEOUT_S", 0)
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        case = repair_case.case
+        case.gate(_GREEN_GATE)
+        case.ci(_ci_scenario(repair_case.pushed_ref, show_after=10 ** 6,
+                             interim=_interim_checks(interim)))
+
+        outcome = repair_case.run()
+
+        assert outcome["status"] == "bot_findings_pending"
+        assert outcome["ci_failure"], outcome
+        calls = case.gh_calls()
+        assert calls.count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+        # The first result stands: no second wait after the rerun.
+        rerun_at = calls.index(["run", "rerun", _REPEAT_RUN, "--failed"])
+        assert ["pr", "checks", _REPEAT_PR, "--required"] not in calls[rerun_at + 1:]
+        assert any(
+            "Step 15 remediation round 1: red required CI check not rerun: GitHub did not show "
+            "a new job for required check green-gate within 0s" in message
+            for message in case.logs
+        ), case.logs
+        assert not any("GitHub started the failed job" in message for message in case.logs)
+
+    @pytest.mark.parametrize("check", ["pre_push", "ci"])
+    def test_round_check_red_again_on_the_same_repair_commit_says_the_repeat_is_used_up(
+            self, repair_case, monkeypatch, check):
+        monkeypatch.setattr(commit_mod, "CI_RERUN_START_POLL_S", 0)
+        case = repair_case.case
+        red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS)
+        if check == "pre_push":
+            case.gate(red, red, red, _GREEN_GATE)
+            case.ci(_ci_scenario(repair_case.pushed_ref, checks=_green_required_checks()))
+        else:
+            case.gate(_GREEN_GATE)
+            case.ci(_ci_scenario(repair_case.pushed_ref, second="red"))
+        round_outcome = repair_case.run()
+        repair = case.git("rev-parse", "HEAD")
+        note = {"check": check, "commit": repair, "failing_tests": [_UNCHANGED_FAILED]}
+        assert round_outcome["status"] == "bot_findings_pending"
+        assert case.notes() == [note]
+
+        # The next run resumes on the same repair commit, and the check is red again.
+        if check == "pre_push":
+            outcome = case.run(commit=repair)
+        else:
+            case.ci(_ci_scenario(repair_case.pushed_ref))
+            outcome = case.run(steps=_CI_STEPS, commit=repair)
+
+        label = "local pre-push gate" if check == "pre_push" else "required CI check"
+        assert (f"Red {label} not repeated: the one repeat for commit {repair[:12]} is used up"
+                in case.logs), case.logs
+        assert not any("already ran" in message for message in case.logs)
+        assert case.notes() == [note]
+        if check == "pre_push":
+            assert outcome["step"] == "run_pre_push_script"
+            assert len(case.gate_runs()) == 3
+        else:
+            assert outcome["step"] == "wait_ci"
+            assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "222")
+            assert case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
 
 
 _LANDING_GATE_NOTE = {"check": "pre_push", "commit": "c" * 40, "failing_tests": [_UNCHANGED_FAILED]}

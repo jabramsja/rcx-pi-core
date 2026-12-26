@@ -18,7 +18,9 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
 import types
 from pathlib import Path
@@ -27,6 +29,9 @@ from unittest.mock import patch
 import pytest
 
 from mu.tests.tools.module_loader import load_module
+from mu.tests.tools.test_commit_executor_local_review import (
+    CONNECTOR_BOT, ConnectorTimeline, LogTrigger, review_query_faults,
+)
 from tests.repo_root import REPO_ROOT
 
 
@@ -2482,6 +2487,763 @@ def test_report_child_cannot_clear_late_unresolved_p1_before_merge(tmp_path, mon
     assert outcome["bot_findings"][0]["thread_id"] == "late"
     assert "P1" in outcome["bot_findings"][0]["body"]
     assert "ensure_review_clear_and_merge" not in result["steps_completed"]
+
+
+# ── REPAIRED THREAD: a repaired review thread counts as settled ─────────
+# The real Step 15 and repair round on a ConnectorTimeline (a PR on a fake
+# clock, beside the saved bot texts in test_commit_executor_local_review).
+# Each round's agent edits the finding's file and writes its per-finding
+# answer where the round's prompt asks; the repair commit and its push move
+# the PR head. The gates, CI waits, ownership records and landed closeout
+# pass: they have their own regressions.
+RT_FIRST = "1" * 40
+RT_REPAIRED = "2" * 40
+RT_SECOND = "3" * 40
+RT_BRANCH = "jabramsja/repaired-thread"
+RT_STEPS = ["validate_inputs", "ensure_feature_branch", "git_commit", "hold_check",
+            "run_pre_push_script", "git_push", "ensure_pr", "wait_ci"]
+RT_REPAIRED_ONE = '{"findings": [{"finding": 1, "repaired": true}]}'
+# The finding of PR1357's review thread PRRT_kwDOQvy8bs7IwzUP, saved from
+# GitHub on 2026-12-26 (written 2026-12-24T23:58:31Z on 96ff1c9, settled by
+# its repair d6e7dc3, whose review found nothing; closed later by a person).
+PR1357_FINDING_BODY = (
+    "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  "
+    "Disable receive-pack automatic GC in the bare fixture**\n\nOn Git 2.43.0, these settings"
+    " still allow the bare repository's `receive-pack` to spawn `git gc --auto --quiet`, so t"
+    "he new `test_native_fixture_commit_and_push_start_no_automatic_maintenance_or_gc` fails "
+    "at its child-process assertion. Reproduced locally; setting `receive.autogc=false` remov"
+    "es that child. The [Git configuration documentation](https://git-scm.com/docs/git-config"
+    "/2.43.0#Documentation/git-config.txt-receiveautogc) explicitly says of this invocation: "
+    "\N{LEFT DOUBLE QUOTATION MARK}You can stop it by setting this variable to false."
+    "\N{RIGHT DOUBLE QUOTATION MARK} Add that setting to the bare fixture so the new regressi"
+    "on does not break the suite on this Git version.\n\nUseful? React with "
+    "\N{THUMBS UP SIGN}\N{NO-BREAK SPACE}/ \N{THUMBS DOWN SIGN}.\n\n<!-- codex-code-review-fi"
+    "nding:v1 -->"
+)
+PR1357_FINDING_BODY_SHA256 = "6d39183581ffe43a3cc6dabe97c0fa46e22d88e6f02edb070e9aa30e24ac2ec8"
+
+
+class _RepairedThreadLanding:
+    def __init__(self, tmp_path, monkeypatch, timeline, *, rounds, pushes=(RT_REPAIRED, RT_SECOND),
+                 on_push=None, edit_path="mu/foo.py"):
+        self.timeline = timeline
+        self.first_head = self.local_head = timeline.pr["headRefOid"]
+        self.pushes = list(pushes)
+        self.rounds = list(rounds)  # per round: (the agent edits a file, its answer text or None)
+        self.on_push = on_push
+        self.edit_path = edit_path  # the finding's file, which the agent edits
+        self.changed = False
+        self.prompts, self.merged, self.commands, self.log = [], [], [], []
+        self.repo = tmp_path / "repo"
+        config = self.repo / "mu" / "tools" / "executors" / "executor_config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"role_agents": {"implementer": "codex", "reviewer": "codex"},
+                                      "backends": {"bot_remediation": "codex"}}) + "\n", encoding="utf-8")
+        bridge_config = self.repo / "bridge_config.json"
+        bridge_config.write_text("{}", encoding="utf-8")
+        self.merge_script = self.repo / "mu" / "tools" / "hooks" / "merge_pr.sh"
+        self.merge_script.parent.mkdir(parents=True)
+        self.merge_script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        self.continuation = self.repo / ".agent_bus" / "executors" / "commit_executor_repaired-thread.json"
+        self.continuation.parent.mkdir(parents=True)
+        self.continuation.write_text(json.dumps({
+            "version": commit_mod.COMMIT_CONTINUATION_VERSION,
+            "status": commit_mod.CONTINUATION_ACTIVE_STATUS,
+            "handoff_sha": "handoff-sha", "target_branch": RT_BRANCH, "commit_sha": self.first_head,
+            "receipt_decision": "COMMIT_GO", "steps_completed": list(RT_STEPS), "pr_number": "673",
+            "updated_at_unix": 0}), encoding="utf-8")
+        adapter = types.SimpleNamespace(name="bot_remediation", cmd=["true"], prompt_via_stdin=False,
+                                        env={}, mode="adapter")
+        monkeypatch.setattr(commit_mod, "_bridge_adapters", types.SimpleNamespace(
+            BridgeAdapterError=RuntimeError, load_bridge_config=lambda _path: {},
+            get_adapter=lambda _config, _name: adapter,
+            AdapterSpec=lambda **kw: types.SimpleNamespace(**kw), run_adapter=self.run_adapter))
+        monkeypatch.setattr(commit_mod, "bridge_config_path", lambda *a, **k: bridge_config)
+        monkeypatch.setattr(commit_mod, "_run", self.run_command)
+        monkeypatch.setattr(commit_mod, "time", types.SimpleNamespace(
+            time=timeline.time, monotonic=timeline.time, sleep=timeline.sleep))
+        monkeypatch.setattr(commit_mod, "ensure_bot_remediation_tracker_followup",
+                            lambda *a, **k: {"updated": False, "errors": []})
+        monkeypatch.setattr(commit_mod, "_run_bot_remediation_staged_test_gate",
+                            lambda *a, **k: {"passed": True})
+        monkeypatch.setattr(commit_mod, "_run_bot_remediation_pre_push_guard",
+                            lambda *a, **k: {"passed": True})
+        monkeypatch.setattr(commit_mod, "_mint_bot_remediation_receipt",
+                            lambda **k: self.repo / "bot_receipt.json")
+        monkeypatch.setattr(commit_mod, "_wait_for_pr_ci", lambda *a, **k: None)
+        monkeypatch.setattr(commit_mod, "record_commit_pr_lifecycle", lambda *a, **k: None)
+        monkeypatch.setattr(commit_mod, "_complete_post_merge_pipeline",
+                            lambda **kw: {**kw["result"], "status": "success", "landed": True})
+
+    def run_adapter(self, spec, *, prompt_text, repo_root, **kwargs):
+        self.prompts.append(prompt_text)
+        self.changed, answer = self.rounds.pop(0)
+        named = re.search(r"write the file `(\.scratch/bot_remediation_answer_[0-9a-z-]+\.json)`", prompt_text)
+        assert named, "the repair prompt names the answer file"
+        if answer is not None:
+            (Path(repo_root) / named[1]).write_text(answer, encoding="utf-8")
+
+    def run_command(self, cmd, cwd=None, timeout=None, check=True, env=None):
+        self.commands.append(list(cmd))
+        answer = self.timeline.github(cmd)
+        if answer is not None:
+            return answer
+
+        def completed(stdout=""):
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return completed(self.local_head + "\n")
+        if cmd == ["git", "remote", "get-url", "origin"]:
+            return completed("https://github.com/jabramsja/rcx-pi-core.git\n")
+        if cmd == ["git", "status", "--porcelain"]:
+            return completed(f" M {self.edit_path}\n" if self.changed else "")
+        if cmd == ["git", "add", "--", self.edit_path]:
+            return completed()
+        if cmd[:3] == ["git", "commit", "-m"]:
+            self.local_head = self.pushes.pop(0)
+            return completed()
+        if cmd == ["git", "push", "--no-verify", "origin", RT_BRANCH]:
+            self.timeline.pr["headRefOid"] = self.local_head
+            if self.on_push is not None:
+                self.on_push(self.local_head)
+            return completed()
+        if cmd == ["bash", str(self.merge_script), "673", "--sweep"]:
+            self.merged.append(self.timeline.elapsed())
+            return completed()
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def run(self):
+        result = {"steps_completed": list(RT_STEPS), "handoff_sha": "handoff-sha",
+                  "commit_sha": self.first_head, "receipt_decision": "COMMIT_GO", "pr_number": "673"}
+        outcome = commit_mod._run_post_commit_pipeline(  # ANTICHEAT_OK: real Step 15 and repair round on a scripted PR
+            handoff={"wave_id": "repaired-thread"}, repo_root=self.repo, result=result,
+            target_branch=RT_BRANCH, base_branch="dev", continuation_path=self.continuation,
+            log=self.log.append)
+        # The executor closes no thread.
+        assert not any("resolveReviewThread" in " ".join(c) or "mutation" in " ".join(c)
+                       for c in self.commands)
+        return outcome
+
+    def settled(self):
+        return [line for line in self.log if "repaired review thread(s) settled" in line]
+
+
+def _rt_timeline(*thread_ids):
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    for thread_id in thread_ids:
+        timeline.thread(thread_id, f"**P1** defect {thread_id}", commit_sha=RT_FIRST)
+    timeline.status(RT_FIRST, "completed", findings=True)
+    return timeline
+
+
+def _rt_review(timeline, head, *, findings=False, running=60, completed=250):
+    """The connector reviews ``head``: running from ``running`` s, completed at ``completed`` s."""
+    timeline.at(running, lambda: timeline.status(head, "running"))
+    if completed is not None:
+        timeline.at(completed, lambda: timeline.status(head, "completed", findings=findings))
+
+
+def _rt_thread_comment(timeline, thread_id, body, *, author=None):
+    thread = next(t for t in timeline.pr["reviewThreads"]["nodes"] if t["id"] == thread_id)
+    thread["comments"]["nodes"].append({
+        "id": f"{thread_id}-reply-{len(thread['comments']['nodes'])}",
+        "author": dict(author or CONNECTOR_BOT), "body": body, "path": "mu/foo.py", "line": 3,
+        "createdAt": timeline.stamp(), "originalCommit": {"oid": timeline.pr["headRefOid"]}})
+
+
+def test_repaired_thread_pr1357_course_lands(tmp_path, monkeypatch):
+    first, repaired = "96ff1c90f092ffea04b0c0c24f3841dcd75917cc", "d6e7dc39bc896de61eeec20accc121743a93b8e6"
+    assert hashlib.sha256(PR1357_FINDING_BODY.encode()).hexdigest() == PR1357_FINDING_BODY_SHA256
+    timeline = ConnectorTimeline(first, branch=RT_BRANCH)
+    timeline.pr["reviewThreads"]["nodes"].append({
+        "id": "PRRT_kwDOQvy8bs7IwzUP", "isResolved": False, "isOutdated": False,
+        "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [{
+            "id": "PRRC_kwDOQvy8bs8AAAABLRH_rQ", "author": dict(CONNECTOR_BOT),
+            "body": PR1357_FINDING_BODY, "path": "mu/tests/tools/test_worktree_lifecycle.py",
+            "line": 117, "createdAt": "2026-12-24T23:58:31Z", "originalCommit": {"oid": first}}]}})
+    timeline.status(first, "completed", findings=True, trigger="PR opened")
+
+    def push(_head):
+        # GitHub moved the finding's line to 119; the thread stayed open and current.
+        timeline.pr["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["line"] = 119
+
+    # Asked after the push; running 2 s later and completed, finding nothing, 226 s after that.
+    _rt_review(timeline, repaired, running=32, completed=258)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                     pushes=[repaired], on_push=push,
+                                     edit_path="mu/tests/tools/test_worktree_lifecycle.py")
+
+    outcome = landing.run()
+
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert timeline.requests == [30.0]
+    assert landing.merged == [300.0]
+    # Settled at the repair round's look and again at the remaining look.
+    assert len(landing.settled()) == 2 and "PRRT_kwDOQvy8bs7IwzUP" in landing.settled()[-1]
+    assert timeline.pr["reviewThreads"]["nodes"][0]["isResolved"] is False
+
+
+@pytest.mark.parametrize("line", ["same", "moved"])
+def test_repaired_thread_settles_with_or_without_a_moved_line(tmp_path, monkeypatch, line):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(_head):
+        if line == "moved":
+            timeline.pr["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["line"] = 9
+
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                     on_push=push)
+
+    outcome = landing.run()
+
+    assert outcome["status"] == "success", outcome
+    assert landing.merged == [285.0] and len(landing.settled()) == 2
+
+
+@pytest.mark.parametrize("since", ["person-replied", "bot-replied", "comment-edited"])
+def test_repaired_thread_written_in_since_is_not_settled(tmp_path, monkeypatch, since):
+    timeline = _rt_timeline("PRRT_one")
+    _rt_review(timeline, RT_REPAIRED)
+
+    def write_in_thread():
+        if since == "person-replied":
+            _rt_thread_comment(timeline, "PRRT_one", "Still broken for me.",
+                               author={"login": "founder", "__typename": "User"})
+        elif since == "bot-replied":
+            _rt_thread_comment(timeline, "PRRT_one", "**P1** still broken after the repair")
+        else:
+            timeline.pr["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["body"] += " (edited)"
+
+    timeline.at(100, write_in_thread)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline,
+                                     rounds=[(True, RT_REPAIRED_ONE), (False, None)])
+
+    outcome = landing.run()
+
+    assert landing.merged == [] and landing.settled() == []
+    if since == "person-replied":
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"] == ["Unresolved human review thread from founder"]
+    else:
+        # The thread went to the next round, whose agent changed nothing.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+        assert outcome["remediation_rounds_attempted"] == 2
+
+
+@pytest.mark.parametrize("answered", ["one-repaired", "both-repaired"])
+def test_repaired_thread_two_findings_in_one_round(tmp_path, monkeypatch, answered):
+    timeline = _rt_timeline("PRRT_one", "PRRT_two")
+    _rt_review(timeline, RT_REPAIRED)
+    second = "true" if answered == "both-repaired" else "false"
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[
+        (True, '{"findings": [{"finding": 1, "repaired": true}, {"finding": 2, "repaired": ' + second + "}]}"),
+        (False, None)])
+
+    outcome = landing.run()
+
+    if answered == "one-repaired":
+        assert len(landing.settled()) == 1 and landing.settled()[0].endswith(": PRRT_one")
+        assert "defect PRRT_one" not in landing.prompts[1] and "defect PRRT_two" in landing.prompts[1]
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_two"]
+        assert landing.merged == []
+    else:
+        # Both settled at the round's look and again at the remaining look.
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert len(landing.prompts) == 1 and landing.merged == [285.0]
+        assert [line.endswith(": PRRT_one, PRRT_two") for line in landing.settled()] == [True, True]
+
+
+@pytest.mark.parametrize("answer", [
+    None, "{not json", '{"findings": []}', '{"findings": [{"finding": 1, "repaired": false}]}',
+    '{"findings": [{"finding": 1, "repaired": "yes"}]}',
+], ids=["missing", "unreadable", "silent", "not-repaired", "not-a-bool"])
+def test_repaired_thread_without_a_readable_repaired_answer_settles_nothing(tmp_path, monkeypatch, answer):
+    timeline = _rt_timeline("PRRT_one")
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline,
+                                     rounds=[(True, answer), (False, None)])
+
+    outcome = landing.run()
+
+    assert landing.settled() == [] and landing.merged == []
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+    assert len(landing.prompts) == 2
+
+
+@pytest.mark.parametrize("second_round", ["no-change", "both-repaired", "only-new-repaired"])
+def test_repaired_thread_new_record_with_findings_settles_nothing(tmp_path, monkeypatch, second_round):
+    timeline = _rt_timeline("PRRT_one")
+    timeline.at(240, lambda: timeline.thread("PRRT_new", "**P1** defect in the repair", commit_sha=RT_REPAIRED))
+    _rt_review(timeline, RT_REPAIRED, findings=True)
+    rounds = [(True, RT_REPAIRED_ONE)]
+    if second_round == "no-change":
+        rounds.append((False, None))
+    else:
+        # The second round's agent edits and answers; its commit is pushed,
+        # and the connector's review of it finds nothing.
+        _rt_review(timeline, RT_SECOND, running=300, completed=450)
+        rounds.append((True, '{"findings": [{"finding": 1, "repaired": true}, {"finding": 2, "repaired": true}]}'
+                       if second_round == "both-repaired" else '{"findings": [{"finding": 2, "repaired": true}]}'))
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=rounds)
+
+    outcome = landing.run()
+
+    # The record of the first repair commit has a finding: nothing is settled
+    # at its look, and the next round gets both open threads.
+    assert "defect PRRT_one" in landing.prompts[1] and "defect in the repair" in landing.prompts[1]
+    if second_round == "no-change":
+        assert landing.settled() == [] and landing.merged == []
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_new"]
+    elif second_round == "both-repaired":
+        # Each repaired now, and the second commit's record without findings:
+        # both settled at its look and again at the remaining look.
+        assert timeline.requests == [30.0, 285.0]
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert landing.merged == [480.0]
+        assert [line.endswith(": PRRT_new, PRRT_one") for line in landing.settled()] == [True, True]
+    else:
+        # Only the new one is settled; the older one is not, whatever the
+        # first round's agent said about it.
+        assert [line.endswith(": PRRT_new") for line in landing.settled()] == [True]
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["remediation_rounds_attempted"] == 2
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+        assert landing.merged == []
+
+
+@pytest.mark.parametrize("thread", ["open", "closed", "only-closed"])
+@pytest.mark.parametrize("when", ["round-look", "remaining-look"])
+def test_repaired_thread_incomplete_comments_stop_before_the_rule(tmp_path, monkeypatch, when, thread):
+    timeline = _rt_timeline("PRRT_one")
+    if thread == "closed":
+        timeline.thread("PRRT_closed", "**P2** closed by a person", commit_sha=RT_FIRST, resolved=True)
+    _rt_review(timeline, RT_REPAIRED)
+    incomplete_id = "PRRT_closed" if thread == "closed" else "PRRT_one"
+
+    def incomplete():
+        node = next(t for t in timeline.pr["reviewThreads"]["nodes"] if t["id"] == incomplete_id)
+        node["comments"]["pageInfo"]["hasPreviousPage"] = True
+        if thread == "only-closed":
+            # A person closed the repaired thread, the only one: the
+            # extraction alone finds nothing in the query.
+            node["isResolved"] = True
+
+    if when == "round-look":
+        timeline.at(100, incomplete)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)])
+    if when == "remaining-look":
+        real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+        def refresh(*args, **kwargs):
+            incomplete()
+            return real_refresh(*args, **kwargs)
+
+        monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+
+    outcome = landing.run()
+
+    assert landing.merged == []
+    if when == "round-look":
+        # Each query of the look is checked before it is read.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["review_wait_failure_class"] == "ValueError"
+        assert landing.settled() == []
+    else:
+        assert outcome["status"] == "error", outcome
+        assert outcome["failure_class"] == "post_remediation_head_refresh_failed"
+        assert "complete review thread comments" in outcome["errors"][0]
+        assert len(landing.settled()) == 1
+
+
+def test_repaired_thread_outdated_thread_goes_as_dev(tmp_path, monkeypatch):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(_head):
+        timeline.pr["reviewThreads"]["nodes"][0]["isOutdated"] = True
+
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, None)], on_push=push)
+
+    outcome = landing.run()
+
+    # Not repaired by its answer, but outdated: dev's rule lets the landing go on.
+    assert outcome["status"] == "success", outcome
+    assert landing.settled() == [] and landing.merged == [285.0]
+
+
+@pytest.mark.parametrize("record", ["names-the-commit-before", "running-at-the-look"])
+def test_repaired_thread_without_an_answer_stops_the_landing(tmp_path, monkeypatch, record):
+    timeline = _rt_timeline("PRRT_one")
+
+    def running_on_push(head):
+        # A review of the repair commit already runs when the round's look
+        # starts, and it never completes.
+        timeline.status(head, "running")
+
+    if record == "names-the-commit-before":
+        _rt_review(timeline, RT_REPAIRED, completed=None)
+    landing = _RepairedThreadLanding(
+        tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+        on_push=None if record == "names-the-commit-before" else running_on_push)
+
+    outcome = landing.run()
+
+    # Asked once while the record names the commit before; nothing asked while
+    # the repair commit's review runs. No answer about the repair within the
+    # wait: no thread is settled, and the open thread stops the landing at the
+    # remaining look (recorded decision).
+    assert timeline.requests == ([30.0] if record == "names-the-commit-before" else [])
+    assert timeline.elapsed() == 30 + commit_mod.BOT_STATE_WAIT_SECONDS
+    assert landing.settled() == [] and landing.merged == []
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+
+
+def test_repaired_thread_each_look_decides_anew(tmp_path, monkeypatch):
+    timeline = _rt_timeline("PRRT_one")
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)])
+    real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+    def refresh(*args, **kwargs):
+        _rt_thread_comment(timeline, "PRRT_one", "**P1** the repair broke it again")
+        return real_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+
+    outcome = landing.run()
+
+    # Settled at the round's look; a bot wrote in the thread before the next one.
+    assert len(landing.settled()) == 1 and landing.merged == []
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
+
+
+@pytest.mark.parametrize("newer", ["findings-not-shown", "findings-shown-later", "note-fails"])
+def test_repaired_thread_remaining_look_reads_a_newer_answer(tmp_path, monkeypatch, newer):
+    timeline = _rt_timeline("PRRT_one")
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)])
+    real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+    def refresh(*args, **kwargs):
+        # Between the round's reading query and the remaining look, a person
+        # asked for another review of the repair commit; it completed with a
+        # finding.
+        timeline.comment("@codex review", author={"login": "founder", "__typename": "User"})
+        timeline.status(RT_REPAIRED, "completed", findings=True)
+        if newer == "findings-shown-later":
+            timeline.at(timeline.elapsed() + 20, lambda: timeline.thread(
+                "PRRT_newer", "**P1** found by the later review", commit_sha=RT_REPAIRED))
+        return real_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+    if newer == "note-fails":
+        real_write = commit_mod._atomic_write_fsynced_json  # ANTICHEAT_OK: wrap the real record write to make it fail
+
+        def write(path, payload):
+            if payload.get(commit_mod.BOT_REVIEW_ANSWER_KEY) == {"commit": RT_REPAIRED, "has_any_findings": True}:
+                raise OSError("No space left on device")
+            return real_write(path, payload)
+
+        monkeypatch.setattr(commit_mod, "_atomic_write_fsynced_json", write)
+
+    outcome = landing.run()
+
+    # Settled at the round's look only: at the remaining look the newer record
+    # is the answer, so the repaired thread is not settled again.
+    assert len(landing.settled()) == 1 and landing.merged == []
+    if newer == "note-fails":
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"][0].startswith("Bot review answer could not be noted: ")
+        return
+    # Noted, and its findings are read from a query made 30 s after seeing it.
+    note = json.loads(landing.continuation.read_text())[commit_mod.BOT_REVIEW_ANSWER_KEY]
+    assert note == {"commit": RT_REPAIRED, "has_any_findings": True}
+    assert timeline.queries[-3:] == [285.0, 285.0, 315.0]
+    assert outcome["status"] == "bot_findings_pending", outcome
+    if newer == "findings-not-shown":
+        assert "does not show" in outcome["errors"][0]
+    else:
+        assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_newer"]
+
+
+@pytest.mark.parametrize("late", ["findings-shown-later", "findings-not-shown", "clean"])
+@pytest.mark.parametrize("seen_at", ["round-recheck", "remaining-look"])
+def test_repaired_thread_answer_first_seen_after_the_rounds_wait(tmp_path, monkeypatch, seen_at, late):
+    timeline = _rt_timeline("PRRT_one")
+    # The repair commit's review runs from 60 s and is still running at the
+    # last query of the round's wait, 15 minutes after its look started.
+    _rt_review(timeline, RT_REPAIRED, completed=None)
+
+    def complete():
+        # It completes after that query and before the next one.
+        timeline.status(RT_REPAIRED, "completed", findings=late != "clean")
+        if late == "findings-shown-later":
+            timeline.at(timeline.elapsed() + 20, lambda: timeline.thread(
+                "PRRT_late", "**P1** found by the late review", commit_sha=RT_REPAIRED))
+
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline,
+                                     rounds=[(True, RT_REPAIRED_ONE), (False, None)])
+    if seen_at == "round-recheck":
+        # The recheck that follows the round's wait.
+        landing.log = LogTrigger("review wait failed after round 1", complete)
+    else:
+        # The remaining look that follows a round without an answer.
+        real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+        def refresh(*args, **kwargs):
+            complete()
+            return real_refresh(*args, **kwargs)
+
+        monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+
+    outcome = landing.run()
+
+    # Asked once, while the record named the commit before; the wait ended
+    # without an answer, and the completed record first seen after it is the
+    # answer: noted, and its findings read from a query made 30 s later.
+    wait_end = 30.0 + commit_mod.BOT_STATE_WAIT_SECONDS
+    assert timeline.requests == [30.0]
+    note = json.loads(landing.continuation.read_text())[commit_mod.BOT_REVIEW_ANSWER_KEY]
+    assert note == {"commit": RT_REPAIRED, "has_any_findings": late != "clean"}
+    assert wait_end in timeline.queries and wait_end + 30 in timeline.queries
+    assert not any("auto-deferring" in line for line in landing.log)
+    if late == "clean":
+        # Settled by it: at the round's recheck and again at the remaining
+        # look, or at the remaining look alone.
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert landing.merged == [wait_end + 30]
+        assert len(landing.settled()) == (2 if seen_at == "round-recheck" else 1)
+        assert len(landing.prompts) == 1
+    elif late == "findings-not-shown":
+        # The stop comes from the look that saw the answer: the round's
+        # names the round.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert "does not show" in outcome["errors"][0]
+        assert outcome.get("remediation_rounds_attempted") == (1 if seen_at == "round-recheck" else None)
+        assert landing.settled() == [] and landing.merged == []
+    elif seen_at == "round-recheck":
+        # Its finding and the unsettled thread reach the next round, whose
+        # agent changed nothing.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["remediation_rounds_attempted"] == 2 and len(landing.prompts) == 2
+        assert "defect PRRT_one" in landing.prompts[1] and "found by the late review" in landing.prompts[1]
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_late"]
+        assert landing.settled() == [] and landing.merged == []
+    else:
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_late"]
+        assert len(landing.prompts) == 1 and landing.settled() == [] and landing.merged == []
+
+
+@pytest.mark.parametrize("findings", [True, False], ids=["finding", "clean"])
+def test_repaired_thread_record_first_seen_after_the_rounds_dev_wait(tmp_path, monkeypatch, findings):
+    # No status record yet: dev's first look reads the connector's formal
+    # review of the first commit and its open thread, and starts the round.
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    timeline.thread("PRRT_one", "**P1** defect PRRT_one", commit_sha=RT_FIRST)
+    timeline.pr["latestReviews"]["nodes"].append({
+        "author": dict(CONNECTOR_BOT), "state": "COMMENTED", "submittedAt": timeline.stamp(),
+        "body": "Codex Review: Here are some automated review suggestions for this pull request.",
+        "commit": {"oid": RT_FIRST}})
+
+    def push(_head):
+        # The repair rewrote the commented line: GitHub marks the thread
+        # outdated, and dev's rule skips it (PR #1361).
+        timeline.pr["reviewThreads"]["nodes"][0]["isOutdated"] = True
+
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline,
+                                     rounds=[(True, RT_REPAIRED_ONE), (False, None)], on_push=push)
+    # While the round's dev wait runs, the connector creates its status
+    # comment: the repair commit's review runs from 20 s. Dev's poll at 15 s
+    # waits out the review query's own timeout, so the recheck after the wait
+    # is the first query to show the record.
+    timeline.at(20, lambda: timeline.status(RT_REPAIRED, "running"))
+    if findings:
+        timeline.at(298, lambda: timeline.thread(
+            "PRRT_new", "**P1** found in the repair", commit_sha=RT_REPAIRED))
+    timeline.at(300, lambda: timeline.status(RT_REPAIRED, "completed", findings=findings))
+    hits = review_query_faults(monkeypatch, commit_mod, timeline, landing.run_command, [(15, "timeout")])
+
+    outcome = landing.run()
+
+    # The first look asked nothing; the round's dev wait asked once, and its
+    # recheck went on waiting for the repair commit's completed record within
+    # the round's 15 minutes, without another request.
+    assert hits == [(15.0, "timeout", 30)]
+    assert timeline.requests == [0.0]
+    assert any("status record first seen after the short wait" in line for line in landing.log)
+    note = json.loads(landing.continuation.read_text())[commit_mod.BOT_REVIEW_ANSWER_KEY]
+    assert note == {"commit": RT_REPAIRED, "has_any_findings": findings}
+    assert 330.0 in timeline.queries
+    if findings:
+        # Its finding reaches the next round, whose agent changed nothing;
+        # nothing is merged.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["remediation_rounds_attempted"] == 2 and len(landing.prompts) == 2
+        assert "found in the repair" in landing.prompts[1]
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_new"]
+        assert landing.merged == []
+    else:
+        # The landing merges once the answer about the repair is in.
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert landing.merged == [330.0] and len(landing.prompts) == 1
+
+
+def test_repaired_thread_with_another_bots_comment_lands(tmp_path, monkeypatch):
+    timeline = _rt_timeline("PRRT_one")
+    # Before the connector's finding, another bot account wrote in the thread.
+    timeline.pr["reviewThreads"]["nodes"][0]["comments"]["nodes"].insert(0, {
+        "id": "PRRT_one-actions", "author": {"login": "github-actions", "__typename": "Bot"},
+        "body": "Coverage report for mu/foo.py", "path": "mu/foo.py", "line": 3,
+        "createdAt": "2000-01-01T00:00:00Z", "originalCommit": {"oid": RT_FIRST}})
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline,
+                                     rounds=[(True, RT_REPAIRED_ONE), (False, None)])
+
+    outcome = landing.run()
+
+    # Only bots wrote in it: settled at the round's look and again at the
+    # remaining look.
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [285.0] and len(landing.prompts) == 1
+    assert [line.endswith(": PRRT_one") for line in landing.settled()] == [True, True]
+
+
+@pytest.mark.parametrize("text,repaired", [
+    ('{"findings": [{"finding": 1, "repaired": true}, {"finding": 2, "repaired": false}]}', {1}),
+    ('{"findings": [{"finding": 2, "repaired": true}]}', {2}),
+    ('{"findings": []}', set()),
+    (None, set()),
+    (b"\xff\xfe", set()),
+    ("{not json", set()),
+    ('[{"finding": 1, "repaired": true}]', set()),
+    ('{"findings": {"finding": 1, "repaired": true}}', set()),
+    ('{"findings": [1]}', set()),
+    ('{"findings": [{"finding": 1, "repaired": true}], "note": "x"}', set()),
+    ('{"findings": [{"finding": 1, "repaired": true, "note": "x"}]}', set()),
+    ('{"findings": [{"finding": 1, "repaired": true}, {"finding": 1, "repaired": false}]}', set()),
+    ('{"findings": [{"finding": 3, "repaired": true}]}', set()),
+    ('{"findings": [{"finding": 0, "repaired": true}]}', set()),
+    ('{"findings": [{"finding": true, "repaired": true}]}', set()),
+    ('{"findings": [{"finding": 1, "repaired": 1}]}', set()),
+    ('{"findings": [{"finding": 1, "repaired": true}], "findings": []}', set()),
+])
+def test_repair_answer_is_read_strictly(tmp_path, text, repaired):
+    path = tmp_path / "answer.json"
+    if isinstance(text, bytes):
+        path.write_bytes(text)
+    elif text is not None:
+        path.write_text(text, encoding="utf-8")
+    assert commit_mod._read_bot_remediation_answer(path, 2) == repaired  # ANTICHEAT_OK: strict per-finding answer
+
+
+def _rt_settle_case():
+    thread = {"id": "PRRT_one", "isResolved": False, "isOutdated": False,
+              "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [{
+                  "id": "C1", "author": dict(CONNECTOR_BOT), "body": "**P1** defect", "path": "mu/foo.py",
+                  "line": 3, "createdAt": "2026-12-26T01:00:00Z", "originalCommit": {"oid": RT_FIRST}}]}}
+    pr_data = {"headRefOid": RT_REPAIRED, "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [thread]}}
+    ledger = commit_mod._new_repair_ledger()  # ANTICHEAT_OK: the run's REPAIRED THREAD ledger
+    commit_mod._record_repair_round(ledger, [{"thread_id": "PRRT_one", "thread_snapshot": json.loads(json.dumps(thread))}], {1})  # ANTICHEAT_OK: a round given PRRT_one, answered repaired
+    ledger["pushed"].add(RT_REPAIRED)
+    ledger["answer"] = {"commit": RT_REPAIRED, "has_any_findings": False}
+    return pr_data, ledger
+
+
+@pytest.mark.parametrize("change,settled", [
+    ("none", True),
+    ("line-moved", True),
+    ("answer-other-commit", False),
+    ("answer-found-something", False),
+    ("no-answer", False),
+    ("head-not-pushed", False),
+    ("said-not-repaired", False),
+    ("never-given", False),
+    ("person-wrote", False),
+    ("bot-like-person", False),
+    ("comment-edited", False),
+    ("comment-recreated", False),
+])
+def test_settled_repaired_thread_rule(change, settled):
+    pr_data, ledger = _rt_settle_case()
+    comments = pr_data["reviewThreads"]["nodes"][0]["comments"]["nodes"]
+    if change == "line-moved":
+        comments[0]["line"] = 30
+    elif change == "answer-other-commit":
+        ledger["answer"] = {"commit": RT_SECOND, "has_any_findings": False}
+    elif change == "answer-found-something":
+        ledger["answer"] = {"commit": RT_REPAIRED, "has_any_findings": True}
+    elif change == "no-answer":
+        ledger["answer"] = None
+    elif change == "head-not-pushed":
+        ledger["pushed"] = set()
+    elif change == "said-not-repaired":
+        commit_mod._record_repair_round(ledger, [{"thread_id": "PRRT_one", "thread_snapshot": json.loads(json.dumps(  # ANTICHEAT_OK: the last round given it decides
+            pr_data["reviewThreads"]["nodes"][0]))}], set())
+    elif change == "never-given":
+        pr_data["reviewThreads"]["nodes"][0]["id"] = "PRRT_other"
+    elif change == "person-wrote":
+        comments.append({"id": "C2", "author": {"login": "founder", "__typename": "User"}, "body": "no",
+                         "createdAt": "2026-12-26T01:05:00Z"})
+    elif change == "bot-like-person":
+        comments[0]["author"] = {"login": "chatgpt-codex-connector", "__typename": "User"}
+    elif change == "comment-edited":
+        comments[0]["body"] += " (edited)"
+    elif change == "comment-recreated":
+        comments[0]["createdAt"] = "2026-12-26T01:05:00Z"
+    findings = {"outcome": "bot_findings", "bot_findings": [{"thread_id": "PRRT_one"}, {"thread_id": None}]}
+    kept = commit_mod._drop_settled_repaired_threads(  # ANTICHEAT_OK: REPAIRED THREAD rule at one look
+        findings, pr_data, RT_REPAIRED, ledger)
+    expected = [{"thread_id": None}] if settled else findings["bot_findings"]
+    assert kept == {"outcome": "bot_findings", "bot_findings": expected}
+
+
+@pytest.mark.parametrize("author,settled", [
+    ({"login": "github-actions", "__typename": "Bot"}, True),
+    ({"login": "dependabot", "__typename": "Bot"}, True),
+    ({"login": "github-actions"}, False),
+    ({"login": "deploy-bot", "__typename": "User"}, False),
+])
+def test_settled_repaired_thread_rule_takes_any_bot_author(author, settled):
+    pr_data, ledger = _rt_settle_case()
+    thread = pr_data["reviewThreads"]["nodes"][0]
+    # Another account wrote in the thread before the connector's finding, and
+    # the round read the thread so.
+    thread["comments"]["nodes"].insert(0, {"id": "C0", "author": author, "body": "Coverage report",
+                                           "createdAt": "2026-12-26T00:30:00Z"})
+    commit_mod._record_repair_round(ledger, [{"thread_id": "PRRT_one", "thread_snapshot": json.loads(json.dumps(thread))}], {1})  # ANTICHEAT_OK: the round read the thread with that comment
+    findings = {"outcome": "bot_findings", "bot_findings": [{"thread_id": "PRRT_one"}]}
+    kept = commit_mod._drop_settled_repaired_threads(  # ANTICHEAT_OK: REPAIRED THREAD rule at one look
+        findings, pr_data, RT_REPAIRED, ledger)
+    # GitHub's actor type says who is a bot, whatever its login looks like.
+    assert kept == ({"outcome": "clean"} if settled else findings)
+
+
+@pytest.mark.parametrize("gap", ["thread-comments", "threads"])
+def test_settled_repaired_thread_rule_needs_complete_threads(gap):
+    pr_data, ledger = _rt_settle_case()
+    if gap == "thread-comments":
+        pr_data["reviewThreads"]["nodes"][0]["comments"]["pageInfo"]["hasPreviousPage"] = True
+    else:
+        pr_data["reviewThreads"]["pageInfo"]["hasNextPage"] = True
+    findings = {"outcome": "bot_findings", "bot_findings": [{"thread_id": "PRRT_one"}]}
+    with pytest.raises(ValueError, match="complete"):
+        commit_mod._drop_settled_repaired_threads(  # ANTICHEAT_OK: incomplete evidence errs before the rule
+            findings, pr_data, RT_REPAIRED, ledger)
+    # Without a ledger, threads or findings the rule is not asked at all.
+    assert commit_mod._drop_settled_repaired_threads(findings, pr_data, RT_REPAIRED, None) == findings  # ANTICHEAT_OK: dev course
+    clean = {"outcome": "clean"}
+    assert commit_mod._drop_settled_repaired_threads(clean, pr_data, RT_REPAIRED, ledger) == clean  # ANTICHEAT_OK: dev course
 
 
 @pytest.mark.parametrize("evidence", ["unchanged", "open-base-drift", "wrong-parents", "missing-parents"])
