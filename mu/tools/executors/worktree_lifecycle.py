@@ -10,17 +10,31 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
+import functools
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+if __name__ == "__main__":
+    # Run as a script, the way each published command runs it (a dry run
+    # among them), the module writes no bytecode: no import below or later,
+    # of a sibling module or of what a sibling imports, writes or refreshes a
+    # .pyc beside its source in the checkout. Imported as a module, it leaves
+    # the caller's setting as it is.
+    sys.dont_write_bytecode = True
 
 try:
     from . import workingrcx_fleet_apply as fleet
@@ -1538,9 +1552,1233 @@ def recover_closeout(directory: Path, *, request_path: Path, request_sha256: str
             return value
 
 
+# --- Lane archive -------------------------------------------------------------
+#
+# One command keeps what the history of origin/dev lacks of one lane and gives
+# that archive its name of its own only after a rebuild from it has been found
+# equal to the lane; a second one rebuilds a lane from such an archive. Neither
+# takes a lane away. mu/docs/agents/WorktreeLifecycle.v0.md describes both.
+
+LANE_ARCHIVES = "rcx_lane_archives"
+LANE_ARCHIVE_SCHEMA = 1
+LANE_ARCHIVE_BASE_REF = "refs/remotes/origin/dev"
+LANE_LIST = "lane-list.json"
+GIT_FOLDER_LIST = "git-folder-list.json"
+LANE_PACK = "objects.pack"
+LANE_CONTENTS = "lane-contents"
+GIT_FOLDER_CONTENTS = "git-folder-contents"
+RESTORED_LANE = "lane"
+RESTORED_GIT_FOLDER = "git-folder"
+LANE_ARCHIVE_LIMIT = (
+    "An archive with a name of its own is a proven copy only of a lane that was at rest while the "
+    "command ran, and it says nothing about the time after: the lane can have changed since, the "
+    "archive can have been damaged, and the origin/dev commit that it counts on can have gone. A "
+    "lane in use can change during the proof in a way that no reading sees, so its archive promises nothing.")
+LANE_ARCHIVE_REMOVES_NOTHING = (
+    "This command takes no lane away. Before a lane goes, its archive has to be rebuilt afresh, with "
+    "the check of its objects and of the origin/dev commit that it counts on, and compared with the "
+    "lane while nobody can change it: that is the task of the lane removal command, not of a hand.")
+_LANE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_ARCHIVE_NAME = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)\+([0-9]{8}T[0-9]{6}\.[0-9]{6}Z)\+([0-9a-f]{64})")
+_TOLERATED_XATTRS = frozenset({"com.apple.provenance", "com.apple.macl"})
+_GIT_FOLDER_FILES = frozenset({"HEAD", "logs/HEAD", "ORIG_HEAD", "FETCH_HEAD", "index",
+                               "commondir", "gitdir", "COMMIT_EDITMSG", "locked"})
+_OBJECT_ID_LENGTH = {"sha1": 40, "sha256": 64}
+_ARCHIVE_ERRORS = (fleet.Hold, OSError, ValueError, KeyError, TypeError, IndexError,
+                   subprocess.SubprocessError)
+
+
+class LaneArchiveRefused(fleet.Hold):
+    """Refused before anything was written."""
+
+
+class LaneArchiveFailed(fleet.Hold):
+    """Ended with an error after writing began.
+
+    Every temporary folder of the call has been taken away, except the
+    entries that `leftovers` names: the system did not let them be deleted.
+    """
+
+    def __init__(self, message: str, *, leftovers: list | None = None):
+        super().__init__(message)
+        self.leftovers = list(leftovers or [])
+
+
+def _shown(value: object) -> str:
+    """A name in a message, quoted so that a space or a line break stays visible."""
+    return json.dumps(value)
+
+
+def _archive_git(cwd: Path, *args: str, stdin: bytes | None = None,
+                 allowed: tuple[int, ...] | None = (0,),
+                 git_dir: Path | None = None) -> subprocess.CompletedProcess:
+    """Run one Git command in the caller's safe Git environment.
+
+    A lane is always the working directory and never a command-line
+    argument, so the process check that finds command lines holding a lane's
+    path meets none of these. Output stays bytes: callers read object ids,
+    single values or NUL-delimited records only.
+    """
+    command = ["git", *(["--git-dir", str(git_dir)] if git_dir is not None else []), *args]
+    feed = dict(input=stdin) if stdin is not None else dict(stdin=subprocess.DEVNULL)
+    process = subprocess.run(command, cwd=cwd, capture_output=True, timeout=600, **feed)
+    if allowed is not None and process.returncode not in allowed:
+        raise fleet.Hold(f"Git {args[0]} failed (exit {process.returncode})")
+    return process
+
+
+def _is_object_id(value: object, object_format: str) -> bool:
+    return (isinstance(value, str) and len(value) == _OBJECT_ID_LENGTH[object_format]
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def _blob_id(data: bytes, object_format: str) -> str:
+    """The object id that Git gives this content as a blob, without any filter."""
+    h = hashlib.new(object_format)
+    h.update(b"blob %d\0" % len(data))
+    h.update(data)
+    return h.hexdigest()
+
+
+@functools.cache
+def _libc():
+    import ctypes
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _xattr_names(path: Path) -> list[str]:
+    """The names of the extended attributes of the entry itself, never of a link's target."""
+    if hasattr(os, "listxattr"):
+        try:
+            return os.listxattr(path, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return []
+            raise
+    if sys.platform != "darwin":
+        raise fleet.Hold("Extended attributes cannot be read on this platform")
+    import ctypes
+    call = _libc().listxattr
+    call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+    call.restype = ctypes.c_ssize_t
+    encoded = os.fsencode(path)
+    while True:
+        size = call(encoded, None, 0, 0x0001)  # XATTR_NOFOLLOW
+        if size < 0:
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number), str(path))
+        if size == 0:
+            return []
+        buffer = ctypes.create_string_buffer(size)
+        got = call(encoded, buffer, size, 0x0001)
+        if got >= 0:
+            return [os.fsdecode(name) for name in buffer.raw[:got].split(b"\0") if name]
+        number = ctypes.get_errno()
+        if number != errno.ERANGE:
+            raise OSError(number, os.strerror(number), str(path))
+
+
+def _has_access_list(path: Path) -> bool:
+    """Whether the entry itself has an access list.
+
+    Linux keeps access lists as extended attributes, which the attribute
+    check already sees; macOS keeps them apart.
+    """
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+    libc = _libc()
+    call = libc.acl_get_link_np
+    call.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    call.restype = ctypes.c_void_p
+    release = libc.acl_free
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = call(os.fsencode(path), 0x00000100)  # ACL_TYPE_EXTENDED
+    if acl:
+        release(acl)
+        return True
+    number = ctypes.get_errno()
+    if number == errno.ENOENT:
+        return False
+    raise OSError(number, os.strerror(number), str(path))
+
+
+def _read_regular(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise fleet.Hold(f"{_shown(str(path))} is no regular file")
+        data = stream.read()
+        if fleet.stable_stat(os.fstat(stream.fileno())) != fleet.stable_stat(info):
+            raise fleet.Hold(f"{_shown(str(path))} changed while it was read")
+    return data
+
+
+def _file_record(path: Path, info: os.stat_result, object_format: str,
+                 keep: bool) -> tuple[dict, bytes | None]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if fleet.stable_stat(os.fstat(stream.fileno())) != fleet.stable_stat(info):
+            raise fleet.Hold(f"The entry {_shown(str(path))} changed while it was read")
+        content = hashlib.sha256()
+        oid = hashlib.new(object_format)
+        oid.update(b"blob %d\0" % info.st_size)
+        chunks, total = [], 0
+        while chunk := stream.read(1024 * 1024):
+            content.update(chunk)
+            oid.update(chunk)
+            total += len(chunk)
+            if keep:
+                chunks.append(chunk)
+        if total != info.st_size or fleet.stable_stat(os.fstat(stream.fileno())) != fleet.stable_stat(info):
+            raise fleet.Hold(f"The entry {_shown(str(path))} changed while it was read")
+    record = dict(kind="file", mode=stat.S_IMODE(info.st_mode), size=info.st_size,
+                  sha256=content.hexdigest(), oid=oid.hexdigest(), mtime_ns=info.st_mtime_ns)
+    return record, (b"".join(chunks) if keep else None)
+
+
+def _scan_folder(root: Path, *, role: str, object_format: str,
+                 keep_contents: bool = False) -> tuple[dict, dict]:
+    """Read a lane's folder (role "lane") or its Git folder (role "git-folder") from its top.
+
+    Every entry, the top included, is checked for refused content before it
+    is listed: anything but a file, folder or link on the top's own file
+    system; an extended attribute other than the two that macOS sets by
+    itself; a file flag; an access list; a file that its owner cannot read or
+    a folder that its owner cannot read, write and enter. Below a lane's top
+    an entry named .git in whatever case, or a folder with HEAD, objects and
+    refs, is a repository of its own. A Git folder holds nothing but the
+    files of _GIT_FOLDER_FILES and folders. The list holds each entry's path,
+    kind and permission bits; a file's size, sha256, blob id and modification
+    time; a link's target. With keep_contents the file contents come back too.
+    """
+    fleet.plain_directory(root)
+    device = root.lstat().st_dev
+    entries, contents = {}, {}
+    pending = [(root, ".")]
+    while pending:
+        path, rel = pending.pop()
+        info = os.lstat(path)
+        shown = _shown(str(root) if rel == "." else rel)
+        where = "the lane" if role == "lane" else "its Git folder"
+        if stat.S_ISDIR(info.st_mode):
+            kind = "folder"
+        elif stat.S_ISREG(info.st_mode):
+            kind = "file"
+        elif stat.S_ISLNK(info.st_mode):
+            kind = "link"
+        else:
+            raise LaneArchiveRefused(f"The entry {shown} of {where} is no file, folder or link")
+        if info.st_dev != device:
+            raise LaneArchiveRefused(f"The entry {shown} of {where} lies on another file system")
+        # The permission bits come first: macOS lets nobody read the extended
+        # attributes of a file that cannot be read.
+        mode = stat.S_IMODE(info.st_mode)
+        if kind == "file" and not mode & 0o400:
+            raise LaneArchiveRefused(f"The owner of the file {shown} of {where} cannot read it")
+        if kind == "folder" and mode & 0o700 != 0o700:
+            raise LaneArchiveRefused(f"The owner of the folder {shown} of {where} cannot read, write and enter it")
+        try:
+            other = sorted(set(_xattr_names(path)) - _TOLERATED_XATTRS)
+            access_list = _has_access_list(path)
+        except OSError as exc:
+            raise LaneArchiveRefused(f"The extended attributes or the access list of the entry {shown} of {where} "
+                                     f"cannot be read ({exc.strerror})") from exc
+        if other:
+            raise LaneArchiveRefused(f"The entry {shown} of {where} has the extended attribute {_shown(other[0])}")
+        if getattr(info, "st_flags", 0):
+            raise LaneArchiveRefused(f"The entry {shown} of {where} has file flags ({info.st_flags:#x})")
+        if access_list:
+            raise LaneArchiveRefused(f"The entry {shown} of {where} has an access list")
+        name = rel.rpartition("/")[2]
+        if role == "lane":
+            if name.casefold() == ".git" and (rel != ".git" or kind != "file"):
+                raise LaneArchiveRefused(f"The lane holds a repository of its own: the entry {shown}")
+        elif kind == "link" or (kind == "file" and rel not in _GIT_FOLDER_FILES):
+            raise LaneArchiveRefused(
+                f"The Git folder holds {shown}, which is none of HEAD, its reflog, ORIG_HEAD, FETCH_HEAD, "
+                "index, commondir, gitdir, COMMIT_EDITMSG, locked and empty folders")
+        if kind == "folder":
+            entries[rel] = dict(kind=kind, mode=mode)
+            with os.scandir(path) as children:
+                names = sorted(child.name for child in children)
+            if role == "lane" and {"head", "objects", "refs"} <= {n.casefold() for n in names}:
+                raise LaneArchiveRefused(
+                    f"The lane holds a repository of its own: the folder {shown} has HEAD, objects and refs")
+            for child in reversed(names):
+                pending.append((path / child, child if rel == "." else rel + "/" + child))
+        elif kind == "link":
+            entries[rel] = dict(kind=kind, mode=mode, target=os.readlink(path))
+        else:
+            entries[rel], data = _file_record(path, info, object_format, keep_contents)
+            if keep_contents:
+                contents[rel] = data
+    return entries, contents
+
+
+def _compare_entries(expected: dict, observed: dict, *, what: str, left: str, right: str) -> None:
+    """Name the first entry that only one side has, or that is not equal."""
+    for rel in sorted(set(expected) | set(observed)):
+        first, second = expected.get(rel), observed.get(rel)
+        if first == second:
+            continue
+        if first is None:
+            raise fleet.Hold(f"{what}: the entry {_shown(rel)} is only in {right}")
+        if second is None:
+            raise fleet.Hold(f"{what}: the entry {_shown(rel)} is only in {left}")
+        fields = sorted(k for k in set(first) | set(second) if first.get(k) != second.get(k))
+        raise fleet.Hold(f"{what}: the entry {_shown(rel)} is not equal ({', '.join(fields)})")
+
+
+def _named_path(data: bytes, relative_to: Path, prefix: bytes = b"") -> Path | None:
+    if not data.startswith(prefix):
+        return None
+    value = data[len(prefix):]
+    value = value[:-1] if value.endswith(b"\n") else value
+    if not value or b"\n" in value or b"\0" in value:
+        return None
+    path = Path(os.fsdecode(value))
+    return Path(os.path.normpath(path if path.is_absolute() else relative_to / path))
+
+
+def _common_dir(repo: Path) -> Path:
+    found = _archive_git(Path(repo), "rev-parse", "--path-format=absolute", "--git-common-dir", allowed=None)
+    if found.returncode:
+        raise LaneArchiveRefused(f"{_shown(str(repo))} is not inside a Git repository")
+    common = Path(fleet.line(found.stdout))
+    fleet.plain_directory(common)
+    return common
+
+
+def _worktree_records(primary: Path) -> list[dict]:
+    """`git worktree list --porcelain -z`: one dict per worktree, read at NUL."""
+    records, current = [], {}
+    for field in _archive_git(primary, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0"):
+        if not field:
+            if current:
+                records.append(current)
+            current = {}
+            continue
+        key, _, value = field.partition(b" ")
+        current[os.fsdecode(key)] = os.fsdecode(value)
+    if current:
+        records.append(current)
+    return records
+
+
+def _locate_lane(repo: Path, name: str) -> dict:
+    """The lane named by its folder in .scratch/worktrees of the main checkout.
+
+    It must be a registered linked worktree of this repository, and it and
+    its Git folder must name each other.
+    """
+    if not isinstance(name, str) or _LANE_NAME.fullmatch(name) is None:
+        raise LaneArchiveRefused("A lane is given by the name of its folder in .scratch/worktrees, "
+                                 "not by a path: " + _shown(name))
+    common = _common_dir(repo)
+    primary = common.parent
+    records = _worktree_records(primary)
+    if not records or records[0].get("worktree") != str(primary) or "bare" in records[0]:
+        raise LaneArchiveRefused(f"{_shown(str(primary))} is not the main checkout of this repository")
+    lanes = primary / ".scratch" / "worktrees"
+    lane = lanes / name
+    shown = _shown(name)
+    if not os.path.lexists(lane):
+        raise LaneArchiveRefused(f"There is no lane folder {shown} in {_shown(str(lanes))}")
+    if not stat.S_ISDIR(lane.lstat().st_mode) or lane.resolve(strict=True) != lane:
+        raise LaneArchiveRefused(f"The lane {shown} is no plain folder")
+    gitfile = lane / ".git"
+    if not os.path.lexists(gitfile) or not stat.S_ISREG(gitfile.lstat().st_mode):
+        raise LaneArchiveRefused(f"The folder {shown} is no registered worktree of this repository: it has no .git file")
+    admin = _named_path(fleet.read_plain(gitfile), lane, b"gitdir: ")
+    if admin is None or admin.parent != common / "worktrees" or not os.path.lexists(admin):
+        raise LaneArchiveRefused(f"The .git file of the lane {shown} names no Git folder of this repository")
+    fleet.plain_directory(admin)
+    named = _named_path(fleet.read_plain(admin / "gitdir"), admin) if os.path.lexists(admin / "gitdir") else None
+    if named != gitfile:
+        raise LaneArchiveRefused(f"The Git folder of the lane {shown} names another place: {_shown(str(named))}")
+    if not any(record.get("worktree") == str(lane) for record in records[1:]):
+        raise LaneArchiveRefused(f"The folder {shown} is no registered worktree of this repository")
+    if (fleet.line(_archive_git(lane, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout) != str(common)
+            or fleet.line(_archive_git(lane, "rev-parse", "--absolute-git-dir").stdout) != str(admin)
+            or fleet.line(_archive_git(lane, "rev-parse", "--show-toplevel").stdout) != str(lane)):
+        raise LaneArchiveRefused(f"Git, asked in the lane {shown}, names another repository or Git folder")
+    object_format = fleet.line(_archive_git(common, "rev-parse", "--show-object-format", git_dir=common).stdout)
+    if object_format not in _OBJECT_ID_LENGTH:
+        raise LaneArchiveRefused("The repository has the unknown object format " + _shown(object_format))
+    return dict(name=name, primary=primary, common=common, path=lane, git_folder=admin,
+                object_format=object_format)
+
+
+def _whole_history(common: Path, object_format: str, *, commit: str | None = None) -> dict:
+    """The origin/dev commit and D, the set of the objects in its history.
+
+    Refused when the repository is shallow, because Git's list of the history
+    stops at the cut without an error; when Git lacks the commit; and when
+    Git's list of the objects of its history ends with an error, as it does
+    for a missing old blob, tree or commit (with the commit-graph switched
+    off, as the safe Git environment has it) and in a partial clone. Whether
+    the content of each object is undamaged stays the business of git fsck.
+    """
+    shallow = _archive_git(common, "rev-parse", "--is-shallow-repository", git_dir=common)
+    if fleet.line(shallow.stdout) != "false":
+        raise LaneArchiveRefused("The repository is shallow: Git's list of the history of origin/dev "
+                                 "stops at the cut without an error, so that history cannot be shown whole")
+    if commit is None:
+        found = _archive_git(common, "rev-parse", "--verify", "--quiet", LANE_ARCHIVE_BASE_REF + "^{commit}",
+                             git_dir=common, allowed=None)
+        commit = fleet.line(found.stdout)
+        if found.returncode or not _is_object_id(commit, object_format):
+            raise LaneArchiveRefused("The repository has no origin/dev commit")
+    else:
+        found = _archive_git(common, "rev-parse", "--verify", "--quiet", str(commit) + "^{commit}",
+                             git_dir=common, allowed=None)
+        if found.returncode or not _is_object_id(commit, object_format) or fleet.line(found.stdout) != commit:
+            raise LaneArchiveRefused(f"Git does not have the origin/dev commit {commit} that the archive counts on")
+    listing = _archive_git(common, "rev-list", "--objects", "--no-object-names", "--stdin",
+                           stdin=(commit + "\n").encode("ascii"), git_dir=common, allowed=None)
+    if listing.returncode:
+        raise LaneArchiveRefused(f"The history of the origin/dev commit {commit} is not whole in this repository: "
+                                 f"Git's list of its objects ends with exit code {listing.returncode}")
+    return dict(commit=commit, objects=frozenset(listing.stdout.decode("ascii").split()))
+
+
+def _lane_head(lane: dict) -> dict:
+    """The branch that the lane's HEAD names, if it names one, and the commit that it stands for."""
+    branch = _archive_git(lane["path"], "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+    commit = _archive_git(lane["path"], "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=None)
+    value = fleet.line(commit.stdout)
+    if commit.returncode or not _is_object_id(value, lane["object_format"]):
+        raise LaneArchiveRefused(f"The HEAD of the lane {_shown(lane['name'])} stands for no commit")
+    return dict(branch=fleet.line(branch.stdout) if branch.returncode == 0 else None, commit=value)
+
+
+def _lines(data: bytes) -> list[bytes]:
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
+def _reflog_roots(data: bytes, object_format: str) -> list[tuple[str, str]]:
+    """Both object ids of each line of the reflog of HEAD."""
+    n = _OBJECT_ID_LENGTH[object_format]
+    pattern = re.compile(rb"([0-9a-f]{%d}) ([0-9a-f]{%d}) " % (n, n))
+    roots = []
+    for number, line in enumerate(_lines(data), 1):
+        match = pattern.match(line)
+        if match is None:
+            raise fleet.Hold(f"Line {number} of the reflog of HEAD names no objects")
+        roots += [(oid.decode("ascii"), f"line {number} of the reflog of HEAD")
+                  for oid in match.groups() if oid.strip(b"0")]
+    return roots
+
+
+def _orig_head_roots(data: bytes, object_format: str) -> list[tuple[str, str]]:
+    match = re.fullmatch(rb"([0-9a-f]{%d})\n?" % _OBJECT_ID_LENGTH[object_format], data)
+    if match is None:
+        raise fleet.Hold("ORIG_HEAD names no object")
+    return [(match[1].decode("ascii"), "ORIG_HEAD")] if match[1].strip(b"0") else []
+
+
+def _fetch_head_roots(data: bytes, object_format: str) -> list[tuple[str, str]]:
+    pattern = re.compile(rb"([0-9a-f]{%d})\t" % _OBJECT_ID_LENGTH[object_format])
+    roots = []
+    for number, line in enumerate(_lines(data), 1):
+        match = pattern.match(line)
+        if match is None:
+            raise fleet.Hold(f"Line {number} of FETCH_HEAD names no object")
+        roots.append((match[1].decode("ascii"), f"line {number} of FETCH_HEAD"))
+    return roots
+
+
+def _index_varint(data: bytes, position: int) -> tuple[int, int]:
+    byte = data[position]
+    position += 1
+    value = byte & 0x7F
+    while byte & 0x80:
+        byte = data[position]
+        position += 1
+        value = ((value + 1) << 7) | (byte & 0x7F)
+    return value, position
+
+
+def _cache_tree_roots(data: bytes, size: int) -> list[tuple[str, str]]:
+    roots, position = [], 0
+    while position < len(data):
+        end = data.index(b"\0", position)
+        space = data.index(b" ", end + 1)
+        newline = data.index(b"\n", space + 1)
+        entries = int(data[end + 1:space])
+        int(data[space + 1:newline])
+        position = newline + 1
+        if entries >= 0:
+            oid = data[position:position + size]
+            if len(oid) != size:
+                raise fleet.Hold("The trees that the index caches are unreadable")
+            roots.append((oid.hex(), "a tree that the index caches"))
+            position += size
+    return roots
+
+
+def _resolve_undo_roots(data: bytes, size: int) -> list[tuple[str, str]]:
+    roots, position = [], 0
+    while position < len(data):
+        end = data.index(b"\0", position)
+        path = os.fsdecode(data[position:end])
+        position = end + 1
+        modes = []
+        for _ in range(3):
+            end = data.index(b"\0", position)
+            modes.append(int(data[position:end], 8))
+            position = end + 1
+        for stage, mode in enumerate(modes, 1):
+            if not mode:
+                continue
+            oid = data[position:position + size]
+            if len(oid) != size:
+                raise fleet.Hold("The settled conflicts that the index keeps are unreadable")
+            position += size
+            # Git's rev-list counts only regular-file versions (S_ISREG) of a settled conflict.
+            if mode & 0o170000 == 0o100000:
+                roots.append((oid.hex(), f"version {stage} of the settled conflict {_shown(path)} in the index"))
+    return roots
+
+
+def _index_roots(data: bytes, object_format: str) -> list[tuple[str, str]]:
+    """Every object that Git's rev-list counts to an index (--indexed-objects).
+
+    Its entries except gitlinks, the trees that it caches and the
+    regular-file versions of a settled conflict that it keeps. Index format
+    versions 2, 3 and 4; an extension that Git requires and this reader does
+    not know, a split index among them, is refused.
+    """
+    size = _OBJECT_ID_LENGTH[object_format] // 2
+    try:
+        if len(data) < 12 + size or data[:4] != b"DIRC":
+            raise fleet.Hold("The index is unreadable")
+        body, trailer = data[:-size], data[-size:]
+        if trailer != bytes(size) and hashlib.new(object_format, body).digest() != trailer:
+            raise fleet.Hold("The index does not have its own checksum")
+        version, count = int.from_bytes(body[4:8], "big"), int.from_bytes(body[8:12], "big")
+        if version not in (2, 3, 4):
+            raise fleet.Hold(f"The index has the version {version}, which this command cannot read")
+        roots, position, previous = [], 12, b""
+        for _ in range(count):
+            start = position
+            fixed = start + 40 + size + 2
+            if fixed > len(body):
+                raise fleet.Hold("The index is unreadable")
+            mode = int.from_bytes(body[start + 24:start + 28], "big")
+            oid = body[start + 40:start + 40 + size].hex()
+            flags = int.from_bytes(body[fixed - 2:fixed], "big")
+            position = fixed
+            if flags & 0x4000:
+                if version < 3:
+                    raise fleet.Hold("The index is unreadable")
+                position += 2
+            if version == 4:
+                strip, position = _index_varint(body, position)
+                end = body.index(b"\0", position)
+                if strip > len(previous):
+                    raise fleet.Hold("The index is unreadable")
+                name = previous[:len(previous) - strip] + body[position:end]
+                position = end + 1
+            else:
+                end = body.index(b"\0", position)
+                name = body[position:end]
+                position = start + ((end - start + 8) & ~7)
+            previous = name
+            if mode & 0o170000 != 0o160000:
+                roots.append((oid, "the index entry " + _shown(os.fsdecode(name))))
+        while position < len(body):
+            signature = body[position:position + 4]
+            length = int.from_bytes(body[position + 4:position + 8], "big")
+            extension = body[position + 8:position + 8 + length]
+            if len(signature) != 4 or len(extension) != length:
+                raise fleet.Hold("The index is unreadable")
+            if signature == b"TREE":
+                roots += _cache_tree_roots(extension, size)
+            elif signature == b"REUC":
+                roots += _resolve_undo_roots(extension, size)
+            elif not 0x41 <= signature[0] <= 0x5A and signature != b"sdir":
+                raise fleet.Hold("The index uses the extension " + _shown(signature.decode("latin-1"))
+                                 + ", which this command cannot read")
+            position += 8 + length
+        return roots
+    except (ValueError, IndexError) as exc:
+        raise fleet.Hold("The index is unreadable") from exc
+
+
+def _git_folder_roots(contents: dict, object_format: str) -> list[tuple[str, str]]:
+    """What the lane names through its Git folder: the reflog of HEAD, ORIG_HEAD, FETCH_HEAD, the index."""
+    roots = []
+    for rel, reader in (("logs/HEAD", _reflog_roots), ("ORIG_HEAD", _orig_head_roots),
+                        ("FETCH_HEAD", _fetch_head_roots), ("index", _index_roots)):
+        if rel in contents:
+            roots += reader(contents[rel], object_format)
+    return roots
+
+
+class _ObjectReader:
+    """Read objects through one `git cat-file --batch` of a repository."""
+
+    def __init__(self, git_dir: Path):
+        self.process = subprocess.Popen(["git", "--git-dir", str(git_dir), "cat-file", "--batch"],
+                                        cwd=git_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+    def read(self, oid: str) -> tuple[str, bytes] | None:
+        self.process.stdin.write(oid.encode("ascii") + b"\n")
+        self.process.stdin.flush()
+        header = self.process.stdout.readline()
+        if header == oid.encode("ascii") + b" missing\n":
+            return None
+        parts = header.split()
+        if len(parts) != 3 or parts[0] != oid.encode("ascii") or not parts[2].isdigit():
+            raise fleet.Hold(f"Git's object reader gave no answer for {oid}")
+        size = int(parts[2])
+        data = self.process.stdout.read(size)
+        if len(data) != size or self.process.stdout.read(1) != b"\n":
+            raise fleet.Hold(f"Git's object reader ended inside {oid}")
+        return parts[1].decode("ascii"), data
+
+
+def _missing_objects(common: Path, roots: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if not roots:
+        return []
+    answer = _archive_git(common, "cat-file", "--batch-check",
+                          stdin="".join(oid + "\n" for oid, _ in roots).encode("ascii"), git_dir=common)
+    lines = _lines(answer.stdout)
+    if len(lines) != len(roots):
+        raise fleet.Hold("Git's object check gave no answer for each object")
+    return [root for root, line in zip(roots, lines) if line.endswith(b" missing")]
+
+
+def lane_archive_content(lane: dict, base: dict, *, reason: str, made_at: str) -> dict:
+    """The first reading: what an archive of the lane holds.
+
+    The lane's folder and its Git folder with their refused-content checks,
+    HEAD, and the objects that the lane names through HEAD, the reflog of
+    HEAD, ORIG_HEAD, FETCH_HEAD and the index (Git's rev-list with
+    --indexed-objects), with all that these reach, less D. The contents
+    stored are those of the lane's files that D does not hold, and every file
+    of the Git folder. The command's writer and proof use what this returns;
+    nothing here writes.
+    """
+    object_format = lane["object_format"]
+    lane_entries, _ = _scan_folder(lane["path"], role="lane", object_format=object_format)
+    git_entries, git_contents = _scan_folder(lane["git_folder"], role="git-folder",
+                                             object_format=object_format, keep_contents=True)
+    head = _lane_head(lane)
+    roots = [(head["commit"], "HEAD")] + _git_folder_roots(
+        {rel: data for rel, data in git_contents.items() if rel != "index"}, object_format)
+    missing = _missing_objects(lane["common"], roots)
+    if missing:
+        raise LaneArchiveRefused(f"Git lacks the object {missing[0][0]} that {missing[0][1]} names")
+    seen = set()
+    revisions = [oid for oid, _ in roots if not (oid in seen or seen.add(oid))]
+    listing = _archive_git(lane["path"], "rev-list", "--objects", "--no-object-names", "--single-worktree",
+                           "--indexed-objects", "--stdin",
+                           stdin="".join(r + "\n" for r in [*revisions, "^" + base["commit"]]).encode("ascii"),
+                           allowed=None)
+    if listing.returncode:
+        index_roots = _index_roots(git_contents["index"], object_format) if "index" in git_contents else []
+        missing = _missing_objects(lane["common"], index_roots)
+        if missing:
+            raise LaneArchiveRefused(f"Git lacks the object {missing[0][0]} that {missing[0][1]} names")
+        raise LaneArchiveRefused("Git lacks an object that the lane's HEAD, reflog, ORIG_HEAD, FETCH_HEAD or "
+                                 f"index reaches (rev-list exit {listing.returncode})")
+    objects = sorted(set(listing.stdout.decode("ascii").split()) - base["objects"])
+    stored = {}
+    for rel, entry in sorted(lane_entries.items()):
+        if entry["kind"] == "file" and entry["oid"] not in base["objects"]:
+            stored.setdefault(entry["oid"], rel)
+    git_stored = {entry["oid"]: git_contents[rel] for rel, entry in git_entries.items() if entry["kind"] == "file"}
+    return dict(lane=lane["name"], reason=reason, made_at=made_at, object_format=object_format, head=head,
+                base=dict(ref=LANE_ARCHIVE_BASE_REF, commit=base["commit"]),
+                lane_entries=lane_entries, git_entries=git_entries, git_contents=git_stored,
+                objects=objects, stored=stored)
+
+
+def _write_pack(common: Path, objects: list[str], path: Path) -> str:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        process = subprocess.run(["git", "--git-dir", str(common), "pack-objects", "--stdout", "-q"],
+                                 cwd=common, input="".join(o + "\n" for o in objects).encode("ascii"),
+                                 stdout=stream, stderr=subprocess.DEVNULL, timeout=600)
+        if process.returncode:
+            raise fleet.Hold(f"Git pack-objects failed (exit {process.returncode})")
+        stream.flush()
+        os.fsync(stream.fileno())
+    return fleet.file_hash(path)
+
+
+def write_lane_archive(folder: Path, content: dict, lane: dict) -> dict:
+    """Write an archive into a new folder with a temporary name and flush it to disk.
+
+    The stored contents are taken from the lane once more and must still
+    have the blob id of the first reading. Returns the archive's name of its
+    own and the sha256 of its lane list, which the proof compares.
+    """
+    object_format = content["object_format"]
+    fleet.new_directory(folder)
+    store = folder / LANE_CONTENTS
+    fleet.new_directory(store)
+    for oid, rel in sorted(content["stored"].items()):
+        data = _read_regular(lane["path"] / rel)
+        if _blob_id(data, object_format) != oid:
+            raise fleet.Hold(f"The entry {_shown(rel)} changed after the lane was read")
+        fleet.write_new(store / oid, data)
+    git_store = folder / GIT_FOLDER_CONTENTS
+    fleet.new_directory(git_store)
+    for oid, data in sorted(content["git_contents"].items()):
+        fleet.write_new(git_store / oid, data)
+    pack_sha256 = _write_pack(lane["common"], content["objects"], folder / LANE_PACK)
+    git_list = fleet.encoded(dict(schema_version=LANE_ARCHIVE_SCHEMA, kind="rcx-lane-git-folder-list",
+                                  entries=content["git_entries"]))
+    fleet.write_new(folder / GIT_FOLDER_LIST, git_list)
+    lane_list = fleet.encoded(dict(
+        schema_version=LANE_ARCHIVE_SCHEMA, kind="rcx-lane-archive", owner=OWNER, lane=content["lane"],
+        lane_path=str(lane["path"]), git_folder=str(lane["git_folder"]), common_dir=str(lane["common"]),
+        reason=content["reason"], made_at=content["made_at"], object_format=object_format,
+        head=content["head"], base=content["base"], entries=content["lane_entries"],
+        git_folder_list_sha256=fleet.digest(git_list), pack_sha256=pack_sha256, limit=LANE_ARCHIVE_LIMIT))
+    fleet.write_new(folder / LANE_LIST, lane_list)
+    fleet.sync_directory(folder)
+    lane_list_sha256 = fleet.digest(lane_list)
+    return dict(name=f"{content['lane']}+{content['made_at']}+{lane_list_sha256}",
+                lane_list_sha256=lane_list_sha256)
+
+
+def _check_entries(entries: object, object_format: str, what: str) -> None:
+    """A list's entries must have a shape that a rebuild can follow and that stays inside its folder."""
+    if type(entries) is not dict or type(entries.get(".")) is not dict or entries["."].get("kind") != "folder":
+        raise fleet.Hold(f"{what} has no top folder")
+    for rel, entry in entries.items():
+        parts = rel.split("/") if isinstance(rel, str) else [""]
+        if rel != "." and (any(p in ("", ".", "..") for p in parts) or "\0" in rel
+                           or entries.get("/".join(parts[:-1]) or ".", {}).get("kind") != "folder"):
+            raise fleet.Hold(f"{what} has the entry {_shown(rel)}, which a rebuild cannot follow")
+        kind = entry.get("kind") if type(entry) is dict else None
+        keys = {"folder": {"kind", "mode"}, "link": {"kind", "mode", "target"},
+                "file": {"kind", "mode", "size", "sha256", "oid", "mtime_ns"}}.get(kind)
+        if (keys is None or set(entry) != keys or type(entry["mode"]) is not int or not 0 <= entry["mode"] <= 0o7777
+                or (kind == "link" and not isinstance(entry["target"], str))
+                or (kind == "file" and (type(entry["size"]) is not int or entry["size"] < 0
+                                        or type(entry["mtime_ns"]) is not int
+                                        or not _is_object_id(entry["oid"], object_format)
+                                        or not _is_object_id(entry["sha256"], "sha256")))):
+            raise fleet.Hold(f"{what} has the entry {_shown(rel)} in a form that this command cannot read")
+
+
+def read_lane_archive_lists(folder: Path, lane_list_sha256: str) -> dict:
+    """The first check of the proof: the two lists and the pack against their hashes.
+
+    The lane list must have the sha256 that names it; the lane list names the
+    sha256 of the Git folder's list and of the pack.
+    """
+    fleet.plain_directory(folder)
+    unexpected = sorted({p.name for p in folder.iterdir()}
+                        - {LANE_LIST, GIT_FOLDER_LIST, LANE_PACK, LANE_CONTENTS, GIT_FOLDER_CONTENTS})
+    if unexpected:
+        raise fleet.Hold("The archive holds an entry of no archive part: " + _shown(unexpected[0]))
+    raw = fleet.read_plain(folder / LANE_LIST)
+    if fleet.digest(raw) != lane_list_sha256:
+        raise fleet.Hold("The lane list does not have the hash that names it")
+    lane = json.loads(raw)
+    if (type(lane) is not dict or lane.get("schema_version") != LANE_ARCHIVE_SCHEMA
+            or lane.get("kind") != "rcx-lane-archive" or lane.get("object_format") not in _OBJECT_ID_LENGTH
+            or type(lane.get("head")) is not dict or type(lane.get("base")) is not dict):
+        raise fleet.Hold("The lane list is no lane archive list that this command can read")
+    git_raw = fleet.read_plain(folder / GIT_FOLDER_LIST)
+    if fleet.digest(git_raw) != lane.get("git_folder_list_sha256"):
+        raise fleet.Hold("The list of the Git folder does not have the hash that the lane list names")
+    git_list = json.loads(git_raw)
+    if type(git_list) is not dict or git_list.get("kind") != "rcx-lane-git-folder-list":
+        raise fleet.Hold("The list of the Git folder is no list that this command can read")
+    if fleet.file_hash(folder / LANE_PACK) != lane.get("pack_sha256"):
+        raise fleet.Hold("The pack does not have the hash that the lane list names")
+    _check_entries(lane.get("entries"), lane["object_format"], "The lane list")
+    _check_entries(git_list.get("entries"), lane["object_format"], "The list of the Git folder")
+    if not _is_object_id(lane["head"].get("commit"), lane["object_format"]) \
+            or not _is_object_id(lane["base"].get("commit"), lane["object_format"]):
+        raise fleet.Hold("The lane list names no HEAD commit or no origin/dev commit")
+    return dict(lane=lane, git=git_list, lane_raw=raw, git_raw=git_raw)
+
+
+def _store_names(folder: Path, object_format: str) -> set[str]:
+    fleet.plain_directory(folder)
+    names = set()
+    for entry in os.scandir(folder):
+        if not _is_object_id(entry.name, object_format) or not entry.is_file(follow_symlinks=False):
+            raise fleet.Hold(f"The archive store {folder.name} holds an entry that is no content: {_shown(entry.name)}")
+        names.add(entry.name)
+    return names
+
+
+def _materialize(root: Path, entries: dict, content, rename: dict) -> None:
+    """Create a folder's entries; parents before children, folder modes last."""
+    order = sorted(entries, key=lambda rel: (-1 if rel == "." else rel.count("/"), rel))
+    os.mkdir(root, 0o700)
+    for rel in order[1:]:
+        entry, path = entries[rel], root / rename.get(rel, rel)
+        if entry["kind"] == "folder":
+            os.mkdir(path, 0o700)
+        elif entry["kind"] == "link":
+            os.symlink(entry["target"], path)
+            if os.chmod in os.supports_follow_symlinks:
+                os.chmod(path, entry["mode"], follow_symlinks=False)
+        else:
+            data = content(rel, entry)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            os.chmod(path, entry["mode"])
+            os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]))
+    for rel in reversed(order):
+        if entries[rel]["kind"] == "folder":
+            os.chmod(root / rename.get(rel, rel) if rel != "." else root, entries[rel]["mode"])
+
+
+def rebuild_lane(archive: Path, lists: dict, target: Path, base: dict, *, common: Path,
+                 git_file: str = ".git") -> dict:
+    """Rebuild an archive into an existing empty folder; the proof and RESTORE share it.
+
+    target receives the lane's files (lane/), its Git folder (git-folder/),
+    the pack and the two lists. A file's content comes from the archive or,
+    when D holds it, from Git, and from nowhere else; the Git folder's files
+    come from the archive only. A stored content that D holds, or that no
+    entry of the lane's list has, is in excess. The lane's .git file is
+    written as git_file. Then the copies of the lists and the pack are
+    compared with their hashes and the rebuilt folders with the lists.
+    """
+    lane, git_list = lists["lane"], lists["git"]
+    object_format = lane["object_format"]
+    history = base["objects"]
+    lane_entries, git_entries = lane["entries"], git_list["entries"]
+    lane_oids = {e["oid"] for e in lane_entries.values() if e["kind"] == "file"}
+    git_oids = {e["oid"] for e in git_entries.values() if e["kind"] == "file"}
+    for oid in sorted(_store_names(archive / LANE_CONTENTS, object_format)):
+        if oid in history:
+            raise fleet.Hold(f"The archive stores the content {oid} in excess: the history of origin/dev holds it")
+        if oid not in lane_oids:
+            raise fleet.Hold(f"The archive stores the content {oid} in excess: no entry of the lane's list has it")
+    for oid in sorted(_store_names(archive / GIT_FOLDER_CONTENTS, object_format)):
+        if oid not in git_oids:
+            raise fleet.Hold(f"The archive stores the content {oid} in excess: no entry of the Git folder's list has it")
+    fleet.write_new(target / LANE_LIST, lists["lane_raw"])
+    fleet.write_new(target / GIT_FOLDER_LIST, lists["git_raw"])
+    with (archive / LANE_PACK).open("rb") as source, (target / LANE_PACK).open("xb") as copy:
+        shutil.copyfileobj(source, copy)
+    if (fleet.digest(fleet.read_plain(target / LANE_LIST)) != fleet.digest(lists["lane_raw"])
+            or fleet.digest(fleet.read_plain(target / GIT_FOLDER_LIST)) != lane["git_folder_list_sha256"]
+            or fleet.file_hash(target / LANE_PACK) != lane["pack_sha256"]):
+        raise fleet.Hold("A copy of a list or of the pack does not have its hash")
+
+    def fitting(rel: str, entry: dict, data: bytes | None, what: str) -> bytes:
+        if (data is None or len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]
+                or _blob_id(data, object_format) != entry["oid"]):
+            raise fleet.Hold(f"The entry {_shown(rel)} of {what} does not fit its list: its content is "
+                             + ("missing" if data is None else "another one"))
+        return data
+
+    with ExitStack() as stack:
+        reader = None
+
+        def lane_content(rel: str, entry: dict) -> bytes:
+            nonlocal reader
+            if entry["oid"] in history:
+                if reader is None:
+                    reader = stack.enter_context(_ObjectReader(common))
+                found = reader.read(entry["oid"])
+                return fitting(rel, entry, found[1] if found and found[0] == "blob" else None, "the lane")
+            path = archive / LANE_CONTENTS / entry["oid"]
+            if not os.path.lexists(path):
+                raise fleet.Hold(f"The content of the entry {_shown(rel)} is missing: neither the archive nor "
+                                 "the history of origin/dev holds it")
+            return fitting(rel, entry, _read_regular(path), "the lane")
+
+        def git_content(rel: str, entry: dict) -> bytes:
+            path = archive / GIT_FOLDER_CONTENTS / entry["oid"]
+            if not os.path.lexists(path):
+                raise fleet.Hold(f"The content of the entry {_shown(rel)} of the Git folder is missing from the archive")
+            return fitting(rel, entry, _read_regular(path), "the Git folder")
+
+        rename = {".git": git_file} if ".git" in lane_entries else {}
+        _materialize(target / RESTORED_LANE, lane_entries, lane_content, rename)
+        _materialize(target / RESTORED_GIT_FOLDER, git_entries, git_content, {})
+    lane_seen, _ = _scan_folder(target / RESTORED_LANE, role="lane", object_format=object_format)
+    _compare_entries({rename.get(rel, rel): e for rel, e in lane_entries.items()}, lane_seen,
+                     what="The rebuilt lane does not fit the lane's list", left="the list", right="the rebuilt copy")
+    git_seen, git_contents = _scan_folder(target / RESTORED_GIT_FOLDER, role="git-folder",
+                                          object_format=object_format, keep_contents=True)
+    _compare_entries(git_entries, git_seen, what="The rebuilt Git folder does not fit its list",
+                     left="the list", right="the rebuilt copy")
+    return dict(lane=lane_seen, git_folder=git_seen, git_contents=git_contents)
+
+
+def _object_links(kind: str, data: bytes, object_format: str) -> list[str]:
+    """The objects that one object names, as Git's reachability follows them."""
+    size = _OBJECT_ID_LENGTH[object_format] // 2
+    links = []
+    if kind == "blob":
+        return links
+    if kind == "tree":
+        position = 0
+        while position < len(data):
+            space = data.index(b" ", position)
+            end = data.index(b"\0", space)
+            oid = data[end + 1:end + 1 + size]
+            if len(oid) != size:
+                raise fleet.Hold("A tree in the pack is unreadable")
+            if data[position:space] != b"160000":
+                links.append(oid.hex())
+            position = end + 1 + size
+        return links
+    if kind not in ("commit", "tag"):
+        raise fleet.Hold("An object in the pack has the unknown type " + _shown(kind))
+    for line in data.split(b"\n\n", 1)[0].split(b"\n"):
+        key, _, value = line.partition(b" ")
+        if key in ((b"tree", b"parent") if kind == "commit" else (b"object",)):
+            value = value.decode("ascii")
+            if not _is_object_id(value, object_format):
+                raise fleet.Hold(f"A {kind} in the pack names no object id")
+            links.append(value)
+    return links
+
+
+def verify_lane_objects(folder: Path, lists: dict, base: dict, rebuilt: dict) -> dict:
+    """The third part of the proof, shared with RESTORE.
+
+    Git takes the pack into an empty repository with no other source of
+    objects and checks every object in it. The walk starts from each object
+    that the lane names, read from the rebuilt Git folder and from the list
+    (HEAD), goes on to all that it reaches and stops at each object of D. An
+    object met that is neither in the pack nor in D is missing; an object of
+    the pack that is never met, or that D holds, is in excess.
+    """
+    lane = lists["lane"]
+    object_format = lane["object_format"]
+    history = base["objects"]
+    check = folder / ".objects-check.git"
+    try:
+        _archive_git(folder, "init", "--bare", "-q", "--object-format=" + object_format, str(check))
+        with (folder / LANE_PACK).open("rb") as pack:
+            process = subprocess.run(["git", "--git-dir", str(check), "index-pack", "--stdin", "--fsck-objects"],
+                                     cwd=check, stdin=pack, capture_output=True, timeout=600)
+        if process.returncode:
+            raise fleet.Hold(f"Git does not take the pack: an object in it is damaged or lacks its base "
+                             f"(index-pack exit {process.returncode})")
+        listed = _archive_git(check, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)",
+                              git_dir=check).stdout.decode("ascii").split()
+        in_pack = set(listed)
+        for oid in sorted(in_pack & history):
+            raise fleet.Hold(f"The pack holds the object {oid} in excess: the history of origin/dev holds it")
+        roots = [(lane["head"]["commit"], "HEAD")] + _git_folder_roots(rebuilt["git_contents"], object_format)
+        met = set()
+        with _ObjectReader(check) as reader:
+            pending = list(reversed(roots))
+            while pending:
+                oid, origin = pending.pop()
+                if oid in history or oid in met:
+                    continue
+                if oid not in in_pack:
+                    raise fleet.Hold(f"The object {oid}, which {origin} names, is missing: neither the pack nor "
+                                     "the history of origin/dev holds it")
+                met.add(oid)
+                found = reader.read(oid)
+                if found is None:
+                    raise fleet.Hold(f"Git cannot read the object {oid} of the pack")
+                kind, data = found
+                pending += [(link, f"the {kind} {oid}") for link in reversed(_object_links(kind, data, object_format))]
+        for oid in sorted(in_pack - met):
+            raise fleet.Hold(f"The pack holds the object {oid} in excess: nothing that the lane names reaches it")
+        return dict(pack_objects=len(in_pack))
+    finally:
+        if os.path.lexists(check):
+            shutil.rmtree(check)
+
+
+def prove_lane_archive(folder: Path, written: dict, lane: dict, base: dict, rebuild: Path) -> dict:
+    """Prove a written archive before it gets its name of its own.
+
+    First, what the archive gives back: its lists and pack against their
+    hashes, then a rebuild into the empty folder rebuild, compared with the
+    lists. Second, whether this is the whole lane: the lane's folder and its
+    Git folder are read once more from their tops, with the refused-content
+    checks and without the lists, and compared with the rebuilt folders; and
+    Git is asked once more for HEAD's branch and commit. Third, the objects:
+    verify_lane_objects. Any misfit raises an error that names it.
+    """
+    lists = read_lane_archive_lists(folder, written["lane_list_sha256"])
+    rebuilt = rebuild_lane(folder, lists, rebuild, base, common=lane["common"])
+    object_format = lane["object_format"]
+    lane_now, _ = _scan_folder(lane["path"], role="lane", object_format=object_format)
+    _compare_entries(rebuilt["lane"], lane_now, what="The lane does not fit its archive",
+                     left="the rebuilt copy", right="the lane")
+    git_now, _ = _scan_folder(lane["git_folder"], role="git-folder", object_format=object_format)
+    _compare_entries(rebuilt["git_folder"], git_now, what="The lane's Git folder does not fit its archive",
+                     left="the rebuilt copy", right="the lane's Git folder")
+    head = _lane_head(lane)
+    if head != lists["lane"]["head"]:
+        raise fleet.Hold(f"HEAD does not fit the archive: Git says branch {_shown(head['branch'])} at "
+                         f"{head['commit']}, the lane list says branch {_shown(lists['lane']['head'].get('branch'))} "
+                         f"at {lists['lane']['head'].get('commit')}")
+    return verify_lane_objects(rebuild, lists, base, rebuilt)
+
+
+def rename_no_replace(source: Path, target: Path) -> None:
+    """Give source the name target, never replacing anything that stands there.
+
+    An ordinary rename replaces an empty folder; this one raises
+    FileExistsError for anything at target, an empty folder and a link to
+    nothing included (RENAME_EXCL on macOS, RENAME_NOREPLACE on Linux).
+    """
+    import ctypes
+    libc = _libc()
+    if sys.platform == "darwin":
+        call = libc.renamex_np
+        call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        call.restype = ctypes.c_int
+        result = call(os.fsencode(source), os.fsencode(target), 0x00000004)  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        call = libc.renameat2
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        call.restype = ctypes.c_int
+        result = call(-100, os.fsencode(source), -100, os.fsencode(target), 0x00000001)  # RENAME_NOREPLACE
+    else:
+        raise fleet.Hold("A rename that never replaces anything is unavailable on this platform")
+    if result != 0:
+        number = ctypes.get_errno()
+        if number in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError(number, os.strerror(number), str(target))
+        raise OSError(number, os.strerror(number), str(source))
+
+
+def _remove_temporaries(paths) -> list[str]:
+    """Take temporary folders away; name each entry that the system does not let go."""
+    left = []
+    for path in paths:
+        if path is None or not os.path.lexists(path):
+            continue
+        failures = []
+        shutil.rmtree(path, onexc=lambda _function, name, error: failures.append(
+            f"{name}: {error.__class__.__name__}"))
+        if os.path.lexists(path) and not failures:
+            failures.append(str(path))
+        left += failures
+    return left
+
+
+def _archive_stamp(ns: int) -> str:
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(ns // 10 ** 9)) + ".%06dZ" % (ns // 1000 % 10 ** 6)
+
+
+def _archive_summary(content: dict) -> dict:
+    entries = content["lane_entries"]
+    return dict(lane=content["lane"], reason=content["reason"], head=content["head"], base=content["base"],
+                lane_entries=len(entries), git_folder_entries=len(content["git_entries"]),
+                stored_contents=len(content["stored"]),
+                stored_bytes=sum(entries[rel]["size"] for rel in content["stored"].values()),
+                pack_objects=len(content["objects"]))
+
+
+def archive_lane(repo: Path, name: str, *, reason: str, dry_run: bool = False) -> dict:
+    """Make a proven archive of the lane .scratch/worktrees/<name>; only read the lane.
+
+    The archive is written into rcx_lane_archives under the common Git folder
+    with a temporary name and gets its name of its own (lane, time and the
+    sha256 of its lane list) only after prove_lane_archive, by a rename that
+    never replaces anything, as the last step. A refusal writes nothing; an
+    error takes the temporary folders away. A dry run makes every check of
+    the first reading, returns what the archive would hold and changes nothing.
+    """
+    stamp = _archive_stamp(time.time_ns())
+    with fleet.safe_git_environment():
+        try:
+            if not isinstance(reason, str) or not reason.strip():
+                raise LaneArchiveRefused("An archive keeps the reason in words; none was given")
+            lane = _locate_lane(repo, name)
+            base = _whole_history(lane["common"], lane["object_format"])
+            content = lane_archive_content(lane, base, reason=reason, made_at=stamp)
+        except LaneArchiveRefused:
+            raise
+        except _ARCHIVE_ERRORS as exc:
+            raise LaneArchiveRefused(str(exc)) from exc
+        summary = _archive_summary(content)
+        if dry_run:
+            return dict(state="DRY_RUN", owner=OWNER, archive=None, stored_files=sorted(
+                rel for rel, e in content["lane_entries"].items()
+                if e["kind"] == "file" and e["oid"] in content["stored"]),
+                objects=content["objects"], limit=LANE_ARCHIVE_LIMIT,
+                note="A dry run has made every check of the first reading and changed nothing.", **summary)
+        archives = lane["common"] / LANE_ARCHIVES
+        created = temporary = rebuild = None
+        try:
+            if not os.path.lexists(archives):
+                try:
+                    fleet.new_directory(archives)
+                    created = archives
+                except FileExistsError:
+                    pass
+            fleet.plain_directory(archives)
+            token = secrets.token_hex(8)
+            temporary = archives / f".tmp-{name}+{stamp}-{token}"
+            rebuild = archives / f".rebuild-{name}+{stamp}-{token}"
+            written = write_lane_archive(temporary, content, lane)
+            fleet.new_directory(rebuild)
+            proven = prove_lane_archive(temporary, written, lane, base, rebuild)
+            if _remove_temporaries([rebuild]):
+                raise fleet.Hold("The rebuilt copy of the proof could not be taken away")
+            final = archives / written["name"]
+            try:
+                rename_no_replace(temporary, final)
+            except FileExistsError:
+                raise fleet.Hold(f"An archive named {_shown(written['name'])} exists already; "
+                                 "it stays as it is") from None
+        except Exception as exc:
+            leftovers = _remove_temporaries([rebuild, temporary])
+            if created is not None:
+                try:
+                    os.rmdir(created)
+                except OSError:
+                    pass
+            raise LaneArchiveFailed(str(exc), leftovers=leftovers) from exc
+        return dict(state="ARCHIVED", owner=OWNER, archive=str(final), proven_pack_objects=proven["pack_objects"],
+                    limit=LANE_ARCHIVE_LIMIT, next_action=LANE_ARCHIVE_REMOVES_NOTHING, **summary)
+
+
+def _restored_git_file_name(entries: dict) -> str:
+    taken = {rel.casefold() for rel in entries if "/" not in rel and rel != "."}
+    number = 1
+    while True:
+        name = ".git.archived" if number == 1 else f".git.archived-{number}"
+        if name.casefold() not in taken:
+            return name
+        number += 1
+
+
+def _no_repository_above(folder: Path) -> None:
+    """Refuse when Git, asked in folder, finds a repository of any kind there or above."""
+    process = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=folder, capture_output=True,
+                             stdin=subprocess.DEVNULL, timeout=60,
+                             env={**os.environ, "LC_ALL": "C", "LANGUAGE": ""})
+    if process.returncode == 128 and b"not a git repository" in process.stderr:
+        return
+    raise LaneArchiveRefused(f"Git, asked in {_shown(str(folder))}, finds a repository there or above it, "
+                             "or cannot tell; a Git command in the restored files would act on it")
+
+
+def restore_lane_archive(repo: Path, archive_name: str, into: Path) -> dict:
+    """Rebuild the lane of an archive into the new folder into; register nothing, change no ref.
+
+    The new folder holds the lane's files (lane/), with its .git file under
+    another name that is free there, its Git folder (git-folder/), the pack
+    with the objects that the history of origin/dev lacks and the two lists.
+    It gets its name only after the first and third parts of the proof and
+    after Git, asked in it, in lane/ and in git-folder/, has found no
+    repository, by a rename that never replaces anything, as the last step;
+    until then it stands beside its place under a temporary name that begins
+    with its own.
+    """
+    with fleet.safe_git_environment():
+        try:
+            match = _ARCHIVE_NAME.fullmatch(archive_name) if isinstance(archive_name, str) else None
+            if match is None:
+                raise LaneArchiveRefused("An archive is given by its name of its own in rcx_lane_archives: "
+                                         + _shown(archive_name))
+            common = _common_dir(repo)
+            archive = common / LANE_ARCHIVES / archive_name
+            if not os.path.lexists(archive):
+                raise LaneArchiveRefused(f"There is no archive {_shown(archive_name)} in {_shown(str(archive.parent))}")
+            lists = read_lane_archive_lists(archive, match[3])
+            if lists["lane"].get("lane") != match[1] or lists["lane"].get("made_at") != match[2]:
+                raise LaneArchiveRefused("The archive's name and its lane list name another lane or time")
+            base = _whole_history(common, lists["lane"]["object_format"], commit=lists["lane"]["base"]["commit"])
+            into = Path(into)
+            if into.name in ("", ".", ".."):
+                raise LaneArchiveRefused(f"{_shown(str(into))} names no new folder")
+            parent = into.absolute().parent
+            if not parent.is_dir():
+                raise LaneArchiveRefused(f"The folder {_shown(str(parent))} that is to hold the lane does not exist")
+            target = parent.resolve(strict=True) / into.name
+            if os.path.lexists(target):
+                raise LaneArchiveRefused(f"Something stands at {_shown(str(target))} already")
+            _no_repository_above(target.parent)
+        except LaneArchiveRefused:
+            raise
+        except _ARCHIVE_ERRORS as exc:
+            raise LaneArchiveRefused(str(exc)) from exc
+        temporary = None
+        try:
+            temporary = target.parent / f"{target.name}.tmp-{secrets.token_hex(8)}"
+            os.mkdir(temporary, 0o700)
+            git_file = _restored_git_file_name(lists["lane"]["entries"])
+            rebuilt = rebuild_lane(archive, lists, temporary, base, common=common, git_file=git_file)
+            verify_lane_objects(temporary, lists, base, rebuilt)
+            # The copy of the Git folder names the folder that holds the new
+            # one as its common folder (../..): where that folder has objects
+            # and refs, Git would take the copy for a repository.
+            for folder in (temporary, temporary / RESTORED_LANE, temporary / RESTORED_GIT_FOLDER):
+                _no_repository_above(folder)
+            try:
+                rename_no_replace(temporary, target)
+            except FileExistsError:
+                raise fleet.Hold(f"Something stands at {_shown(str(target))} by now; it stays as it is") from None
+        except Exception as exc:
+            raise LaneArchiveFailed(str(exc), leftovers=_remove_temporaries([temporary])) from exc
+        lane = lists["lane"]
+        return dict(state="RESTORED", owner=OWNER, folder=str(target), lane_folder=str(target / RESTORED_LANE),
+                    git_folder=str(target / RESTORED_GIT_FOLDER), git_file_name=git_file,
+                    lane=lane["lane"], reason=lane["reason"], made_at=lane["made_at"], head=lane["head"],
+                    base=lane["base"],
+                    note=("The pack holds only the objects that the history of the named origin/dev commit lacks; "
+                          "the others are read from the repository. No worktree was registered and no ref changed."))
+
+
+def _lane_archive_main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    others = (args.record, args.authority_commit, args.merge_sha, args.request_id, args.request, args.request_sha256)
+    if (any(value is not None for value in others) or args.complete or args.recover_sync
+            or args.plan_closeout_recovery or args.recover_closeout
+            or (args.archive_lane is None) == (args.restore_archive is None)):
+        parser.error("Select one of --archive-lane and --restore-archive, without completion or recovery options")
+    if args.archive_lane is not None:
+        if args.into is not None or args.reason is None:
+            parser.error("--archive-lane requires --reason and excludes --into")
+    elif args.reason is not None or args.dry_run or args.into is None:
+        parser.error("--restore-archive requires --into and excludes --reason and --dry-run")
+    try:
+        if args.archive_lane is not None:
+            value = archive_lane(Path.cwd(), args.archive_lane, reason=args.reason, dry_run=args.dry_run)
+        else:
+            value = restore_lane_archive(Path.cwd(), args.restore_archive, args.into)
+    except LaneArchiveFailed as exc:
+        value = dict(state="FAILED", owner=OWNER, reason=str(exc), leftovers=exc.leftovers)
+    except LaneArchiveRefused as exc:
+        value = dict(state="REFUSED", owner=OWNER, reason=str(exc))
+    print(json.dumps(value, sort_keys=True))
+    return 0 if value["state"] in {"ARCHIVED", "DRY_RUN", "RESTORED"} else 3
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--record", required=True, type=Path)
+    parser.add_argument("--record", type=Path)
     parser.add_argument("--complete", action="store_true")
     parser.add_argument("--recover-sync", action="store_true")
     parser.add_argument("--authority-commit")
@@ -1550,7 +2788,21 @@ def main(argv=None) -> int:
     parser.add_argument("--request-id")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--request-sha256")
+    parser.add_argument("--archive-lane", metavar="NAME",
+                        help="make a proven archive of the lane .scratch/worktrees/NAME; the lane stays")
+    parser.add_argument("--reason", help="why the archive is made, kept in its lane list")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --archive-lane: make the checks, show what the archive would hold, write nothing")
+    parser.add_argument("--restore-archive", metavar="ARCHIVE",
+                        help="rebuild the lane of the archive ARCHIVE of rcx_lane_archives")
+    parser.add_argument("--into", type=Path, help="with --restore-archive: the new folder to rebuild into")
     args = parser.parse_args(argv)
+    if args.archive_lane is not None or args.restore_archive is not None:
+        return _lane_archive_main(parser, args)
+    if args.reason is not None or args.dry_run or args.into is not None:
+        parser.error("--reason, --dry-run and --into belong to --archive-lane or --restore-archive")
+    if args.record is None:
+        parser.error("the following arguments are required: --record")
     if args.plan_closeout_recovery or args.recover_closeout:
         if (args.complete or args.recover_sync or not args.authority_commit
                 or args.plan_closeout_recovery == args.recover_closeout):

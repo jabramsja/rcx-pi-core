@@ -1,16 +1,18 @@
 """Native completion in real disposable repositories, with surviving owners."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
 import os
 from pathlib import Path
+import py_compile
 import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -3244,3 +3246,1265 @@ def test_hold_without_a_process_diagnostic_persists_exactly_todays_result(native
                       attempts_exhausted=lifecycle.MAX_ATTEMPTS)
     assert (directory / "completion.json").read_bytes() == fleet.encoded(completion)
     assert result == completion
+
+
+# ---------------------------------------------------------------------------
+# Lane archive: ARCHIVE and RESTORE of one lane, cases (a) to (o).
+#
+# The regressions build real Git repositories from the module's small native
+# repository. The Git and Python processes that they start run without the
+# caller's repository selectors (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE) and
+# without PYTEST_ADDOPTS; the shared Git maintenance settings in
+# GIT_CONFIG_PARAMETERS stay in their environment. The commands under test
+# run in this process, so archive_caller_env takes the same names out of
+# os.environ for each case.
+
+ARCHIVE_SELECTORS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS")
+ARCHIVE_IDENTITY = dict(GIT_AUTHOR_NAME="Archive fixture", GIT_AUTHOR_EMAIL="archive@example.invalid",
+                        GIT_COMMITTER_NAME="Archive fixture", GIT_COMMITTER_EMAIL="archive@example.invalid")
+ARCHIVE_TOOL = REPO_ROOT / "mu" / "tools" / "executors" / "worktree_lifecycle.py"
+ODD_NAME = "name with space\nand line " + chr(0xE9) + ".txt"
+
+
+class Interruption(BaseException):
+    """Stands for a signal that ends a command between two of its steps."""
+
+
+def archive_environment(**extra):
+    env = {k: v for k, v in os.environ.items() if k not in ARCHIVE_SELECTORS}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_EDITOR="true",
+               PYTHONDONTWRITEBYTECODE="1", **ARCHIVE_IDENTITY, **extra)
+    return env
+
+
+def agit(cwd, *args, check=True, input=None, **extra):
+    process = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false", *args],
+                             cwd=cwd, env=archive_environment(**extra), capture_output=True, input=input)
+    if check and process.returncode:
+        pytest.fail(f"git {' '.join(args)} exited {process.returncode}: "
+                    f"{process.stderr.decode(errors='replace')}", pytrace=False)
+    return process
+
+
+def gout(cwd, *args):
+    return agit(cwd, *args).stdout.decode().strip()
+
+
+def blob_of(repo, data):
+    return agit(repo, "hash-object", "--stdin", input=data).stdout.decode().strip()
+
+
+@pytest.fixture
+def archive_caller_env(monkeypatch):
+    for key in ARCHIVE_SELECTORS:
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(scope="module")
+def archive_base(tmp_path_factory):
+    # The module's small native repository with a dev history of four commits:
+    # folders, an executable file, and a file whose first content only an
+    # older commit holds. Each case copies it.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        for key in ARCHIVE_SELECTORS:
+            monkeypatch.delenv(key, raising=False)
+        primary, _, _ = make_native_base(tmp_path_factory.mktemp("archive-base"), monkeypatch)
+        (primary / "sub" / "deep").mkdir(parents=True)
+        (primary / "sub" / "a.txt").write_bytes(b"a\n")
+        (primary / "sub" / "deep" / "old.txt").write_bytes(b"first dev content\n")
+        (primary / "tool.sh").write_bytes(b"#!/bin/sh\necho tool\n")
+        (primary / "tool.sh").chmod(0o755)
+        agit(primary, "add", "-A")
+        agit(primary, "commit", "-qm", "archive base: folders")
+        (primary / "sub" / "deep" / "old.txt").write_bytes(b"second dev content\n")
+        (primary / "tracked").write_bytes(b"native code, second version\n")
+        agit(primary, "commit", "-qam", "archive base: second contents")
+        (primary / "third.txt").write_bytes(b"third\n")
+        agit(primary, "add", "third.txt")
+        agit(primary, "commit", "-qm", "archive base: third")
+        agit(primary, "push", "-q", "origin", "dev")
+    return primary
+
+
+@pytest.fixture
+def archive_repo(tmp_path, archive_caller_env, archive_base):
+    """A copy of the archive base with its own remote, in a folder that no repository holds."""
+    root = tmp_path.resolve()
+    primary, remote = root / "WorkingRCX", root / "origin.git"
+    shutil.copytree(archive_base, primary, symlinks=True)
+    shutil.copytree(archive_base.parent / "origin.git", remote, symlinks=True)
+    agit(primary, "remote", "set-url", "origin", str(remote))
+    if agit(root, "rev-parse", "--git-dir", check=False).returncode != 128:
+        pytest.fail(f"{root} lies inside a Git repository, where RESTORE refuses to write", pytrace=False)
+    return primary
+
+
+def add_lane(primary, name, *, branch=None, start="dev"):
+    lane = primary / ".scratch" / "worktrees" / name
+    agit(primary, "worktree", "add", "-q", "-b", branch or name, str(lane), start)
+    return lane
+
+
+def git_folder(lane):
+    return Path(gout(lane, "rev-parse", "--absolute-git-dir"))
+
+
+def archives_of(repo):
+    folder = Path(repo) / ".git" / lifecycle.LANE_ARCHIVES
+    return sorted(os.listdir(folder)) if os.path.lexists(folder) else None
+
+
+def archive(repo, name, *, reason="kept for the regression", dry_run=False):
+    return lifecycle.archive_lane(repo, name, reason=reason, dry_run=dry_run)
+
+
+def archive_cli(cwd, *args):
+    process = subprocess.run([sys.executable, "-B", str(ARCHIVE_TOOL), *args], cwd=cwd,
+                             env=archive_environment(), capture_output=True, text=True, timeout=300)
+    return process.returncode, (json.loads(process.stdout) if process.stdout.strip() else None), process.stderr
+
+
+def tree_state(root, *, skip=()):
+    """Each entry from root down: its kind and permission bits, a file's bytes
+    and modification time, a link's target. The bytes of a file that its
+    owner cannot read stay out."""
+    root, skip = Path(root), {Path(p) for p in skip}
+    state, pending = {}, [root]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        rel = path.relative_to(root).as_posix()
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode):
+            state[rel] = ("link", mode, os.readlink(path))
+        elif stat.S_ISDIR(info.st_mode):
+            state[rel] = ("folder", mode)
+            pending += [child for child in path.iterdir() if child not in skip]
+        elif stat.S_ISREG(info.st_mode):
+            state[rel] = ("file", mode, path.read_bytes() if mode & 0o400 else None, info.st_mtime_ns)
+        else:
+            state[rel] = ("other", stat.S_IFMT(info.st_mode), mode)
+    return state
+
+
+def restored_state(folder, git_file_name):
+    """The restored lane's entries, its .git file under its own name again."""
+    state = tree_state(Path(folder) / lifecycle.RESTORED_LANE)
+    return {(".git" if rel == git_file_name else rel): value for rel, value in state.items()}
+
+
+def flip_byte(path):
+    data = bytearray(Path(path).read_bytes())
+    data[len(data) // 2] ^= 0x01
+    Path(path).write_bytes(bytes(data))
+
+
+def pack_object_ids(pack, scratch):
+    check = Path(scratch) / ("pack-check-" + os.urandom(6).hex() + ".git")
+    agit(scratch, "init", "-q", "--bare", str(check))
+    agit(check, "index-pack", "--stdin", input=Path(pack).read_bytes())
+    ids = set(gout(check, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split())
+    shutil.rmtree(check)
+    return ids
+
+
+def history_objects(repo, commit="origin/dev"):
+    return set(gout(repo, "rev-list", "--objects", "--no-object-names", commit).split())
+
+
+def objects_check_repo(primary, pack, scratch):
+    """A bare repository with the objects of pack and, through alternates, those of primary."""
+    check = Path(scratch) / "objects-check.git"
+    agit(scratch, "init", "-q", "--bare", str(check))
+    (check / "objects" / "info" / "alternates").write_text(str(primary / ".git" / "objects") + "\n")
+    agit(check, "index-pack", "--stdin", input=Path(pack).read_bytes())
+    return check
+
+
+def loose_commit(repo, parent, message, files=()):
+    """A commit of parent's tree with top-level files set, made without any ref, reflog or index."""
+    tree, blobs = gout(repo, "rev-parse", parent + "^{tree}"), {}
+    for name, data in files:
+        blobs[name] = agit(repo, "hash-object", "-w", "--stdin", input=data).stdout.decode().strip()
+        listed = [entry for entry in agit(repo, "ls-tree", "-z", tree).stdout.split(b"\0")
+                  if entry and entry.split(b"\t", 1)[1] != name.encode()]
+        listed.append(b"100644 blob " + blobs[name].encode() + b"\t" + name.encode())
+        tree = agit(repo, "mktree", "-z", input=b"\0".join(listed) + b"\0").stdout.decode().strip()
+    return gout(repo, "commit-tree", tree, "-p", parent, "-m", message), blobs
+
+
+def set_extended_attribute(path, name=None):
+    """Give path an extended attribute and return its name; skip where none can be set."""
+    if hasattr(os, "setxattr"):
+        name = name or "user.rcx-test"
+        try:
+            os.setxattr(path, name, b"1", follow_symlinks=False)
+        except OSError as exc:
+            pytest.skip(f"this file system keeps no extended attribute {name}: {exc}")
+        return name
+    if sys.platform == "darwin" and os.path.exists("/usr/bin/xattr"):
+        name = name or "org.example.rcx-test"
+        subprocess.run(["/usr/bin/xattr", "-w", name, "1", str(path)], check=True, capture_output=True)
+        return name
+    pytest.skip("no extended attribute can be set here")
+
+
+def full_lane(primary, name, variant):
+    """The lane of case (a): each kind of content that an archive keeps."""
+    lane = add_lane(primary, name)
+    admin = git_folder(lane)
+    origin = primary.parent / "origin.git"
+    # A commit of its own that another branch names as well.
+    (lane / "own.txt").write_bytes(b"a commit of the lane's own\n")
+    agit(lane, "add", "own.txt")
+    agit(lane, "commit", "-qm", "own")
+    own = gout(lane, "rev-parse", "HEAD")
+    agit(lane, "branch", name + "-also", own)
+    # A commit that only the reflog of HEAD names.
+    agit(lane, "checkout", "-q", "--detach")
+    (lane / "reflog-only.txt").write_bytes(b"named by the reflog of HEAD only\n")
+    agit(lane, "add", "reflog-only.txt")
+    agit(lane, "commit", "-qm", "reflog only")
+    reflog_only = gout(lane, "rev-parse", "HEAD")
+    agit(lane, "checkout", "-q", *(["--detach", own] if variant == "detached" else [name]))
+    # A settled conflict of which only the index still names the other side.
+    (lane / "conflict.txt").write_bytes(b"our side\n")
+    agit(lane, "add", "conflict.txt")
+    agit(lane, "commit", "-qm", "ours")
+    ours = gout(lane, "rev-parse", "HEAD")
+    theirs, blobs = loose_commit(lane, own, "theirs", [("conflict.txt", b"their side\n")])
+    agit(lane, "branch", name + "-theirs", theirs)
+    assert agit(lane, "merge", "-q", "--no-edit", name + "-theirs", check=False).returncode == 1
+    (lane / "conflict.txt").write_bytes(b"settled\n")
+    agit(lane, "add", "conflict.txt")
+    agit(lane, "merge", "--quit")
+    # A commit that only ORIG_HEAD names and one that only FETCH_HEAD names.
+    orig_only, _ = loose_commit(lane, ours, "orig only")
+    agit(lane, "update-ref", "--no-deref", "ORIG_HEAD", orig_only)
+    fetch_only, _ = loose_commit(lane, ours, "fetch only")
+    agit(lane, "push", "-q", str(origin), f"{fetch_only}:refs/heads/{name}-fetched")
+    agit(lane, "fetch", "-q", str(origin), f"refs/heads/{name}-fetched")
+    # A changed file, a file staged and then changed again, untracked and
+    # ignored files, an empty folder, a link to nothing, an executable and a
+    # read-only file, a name with a space, a line break and an accented letter.
+    (lane / "tracked").write_bytes(b"changed in the lane\n")
+    (lane / "sub" / "a.txt").write_bytes(b"staged content\n")
+    agit(lane, "add", "sub/a.txt")
+    staged = gout(lane, "rev-parse", ":sub/a.txt")
+    (lane / "sub" / "a.txt").write_bytes(b"changed after staging\n")
+    (lane / "notes.txt").write_bytes(b"untracked\n")
+    (lane / ".agent_bus-archive").mkdir()
+    (lane / ".agent_bus-archive" / "state.json").write_bytes(b'{"ignored": true}\n')
+    (lane / "empty").mkdir()
+    os.symlink("no/such/target", lane / "dangling")
+    (lane / "run.sh").write_bytes(b"#!/bin/sh\necho run\n")
+    (lane / "run.sh").chmod(0o755)
+    (lane / "readonly.txt").write_bytes(b"read only\n")
+    (lane / "readonly.txt").chmod(0o444)
+    (lane / ODD_NAME).write_bytes(b"odd name\n")
+    assert blobs["conflict.txt"] in gout(lane, "ls-files", "--resolve-undo")
+    assert gout(lane, "rev-parse", "--verify", "ORIG_HEAD") == orig_only
+    assert (admin / "FETCH_HEAD").read_text().startswith(fetch_only + "\t")
+    assert reflog_only in (admin / "logs" / "HEAD").read_text()
+    if variant == "no-reflog":
+        (admin / "logs" / "HEAD").unlink()
+    if variant == "locked":
+        agit(primary, "worktree", "lock", "--reason", "kept for the archive regression", str(lane))
+    lane.chmod(0o751)
+    admin.chmod(0o711)
+    commits = [own, ours, orig_only, fetch_only] + ([] if variant == "no-reflog" else [reflog_only])
+    return dict(lane=lane, admin=admin, commits=commits, staged=staged, theirs_blob=blobs["conflict.txt"],
+                settled=gout(lane, "rev-parse", ":conflict.txt"),
+                branches=[name, name + "-also", name + "-theirs"])
+
+
+@pytest.mark.parametrize("variant", ["plain", "no-reflog", "detached", "locked"])
+def test_restore_gives_back_every_kind_of_lane_content_after_lane_branches_and_objects_are_gone(
+        archive_repo, variant):
+    # Case (a). The plain variant runs both commands through their command line.
+    primary = archive_repo
+    built = full_lane(primary, "lane-a", variant)
+    lane, admin = built["lane"], built["admin"]
+    lane_before, admin_before = tree_state(lane), tree_state(admin)
+    head = dict(branch=None if variant == "detached" else "refs/heads/lane-a", commit=gout(lane, "rev-parse", "HEAD"))
+    reason = "case (a), " + variant
+    if variant == "plain":
+        code, made, _ = archive_cli(primary, "--archive-lane", "lane-a", "--reason", reason)
+        assert code == 0, made
+    else:
+        made = archive(primary, "lane-a", reason=reason)
+    assert (made["state"], made["head"], made["reason"]) == ("ARCHIVED", head, reason), made
+    assert made["limit"] == lifecycle.LANE_ARCHIVE_LIMIT
+    assert made["next_action"] == lifecycle.LANE_ARCHIVE_REMOVES_NOTHING
+    assert tree_state(lane) == lane_before and tree_state(admin) == admin_before
+    agit(primary, "worktree", "remove", *(["--force"] * (2 if variant == "locked" else 1)), str(lane))
+    agit(primary, "branch", "-D", *built["branches"])
+    agit(primary, "worktree", "prune")
+    agit(primary, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+    agit(primary, "prune", "--expire=now")
+    gone = built["commits"] + [built["staged"], built["theirs_blob"], built["settled"]]
+    assert [oid for oid in gone if agit(primary, "cat-file", "-e", oid, check=False).returncode == 0] == []
+    target = primary.parent / "restored"
+    name = Path(made["archive"]).name
+    if variant == "plain":
+        code, restored, _ = archive_cli(primary, "--restore-archive", name, "--into", str(target))
+        assert code == 0, restored
+    else:
+        restored = lifecycle.restore_lane_archive(primary, name, target)
+    assert (restored["state"], restored["git_file_name"], restored["head"]) == ("RESTORED", ".git.archived", head)
+    assert restored_state(target, ".git.archived") == lane_before
+    assert tree_state(target / lifecycle.RESTORED_GIT_FOLDER) == admin_before
+    assert lane_before["."] == ("folder", 0o751) and admin_before["."] == ("folder", 0o711)
+    listed = json.loads((target / lifecycle.LANE_LIST).read_bytes())
+    assert (listed["head"], listed["reason"], listed["limit"]) == (head, reason, lifecycle.LANE_ARCHIVE_LIMIT)
+    check = objects_check_repo(primary, target / lifecycle.LANE_PACK, primary.parent)
+    agit(check, "rev-list", "--objects", *built["commits"])
+    for oid, data in ((built["staged"], b"staged content\n"), (built["theirs_blob"], b"their side\n"),
+                      (built["settled"], b"settled\n")):
+        assert agit(check, "cat-file", "blob", oid).stdout == data
+
+
+def test_archive_of_an_unchanged_lane_holds_no_object_and_no_content_of_dev_history(archive_repo):
+    # Case (b), first part.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-b")
+    made = archive(primary, "lane-b")
+    folder = Path(made["archive"])
+    assert (made["pack_objects"], made["proven_pack_objects"]) == (0, 0)
+    assert pack_object_ids(folder / lifecycle.LANE_PACK, primary.parent) == set()
+    stored = set(os.listdir(folder / lifecycle.LANE_CONTENTS))
+    assert stored == {blob_of(primary, (lane / ".git").read_bytes())}
+    assert not stored & history_objects(primary)
+
+
+def test_archive_pack_holds_only_the_lane_commit_and_its_new_trees(archive_repo):
+    # Case (b), second part: the lane's commit gives a file back the content
+    # that an older dev commit holds.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-b2")
+    first = gout(primary, "rev-parse", "origin/dev~2:sub/deep/old.txt")
+    (lane / "sub" / "deep" / "old.txt").write_bytes(b"first dev content\n")
+    agit(lane, "commit", "-qam", "back to the first content")
+    commit = gout(lane, "rev-parse", "HEAD")
+    assert gout(lane, "rev-parse", "HEAD:sub/deep/old.txt") == first
+    history = history_objects(primary)
+    trees = {gout(lane, "rev-parse", commit + "^{tree}")} | {
+        line.split()[2] for line in gout(lane, "ls-tree", "-r", "-t", commit).splitlines() if line.split()[1] == "tree"}
+    expected = {commit} | (trees - history)
+    made = archive(primary, "lane-b2")
+    folder = Path(made["archive"])
+    assert pack_object_ids(folder / lifecycle.LANE_PACK, primary.parent) == expected
+    assert first in history and len(expected) >= 2
+    assert set(os.listdir(folder / lifecycle.LANE_CONTENTS)) == {blob_of(primary, (lane / ".git").read_bytes())}
+
+
+@pytest.mark.parametrize("outcome", ["archived", "refused", "failed proof"])
+def test_archive_changes_nothing_but_the_folder_of_the_archives(archive_repo, monkeypatch, outcome):
+    # Case (c): with an earlier archive, another worktree, a stash and a
+    # lifecycle record in place.
+    primary = archive_repo
+    neighbour = add_lane(primary, "neighbour")
+    (neighbour / "work.txt").write_bytes(b"neighbour work\n")
+    archive(primary, "neighbour")
+    lane = add_lane(primary, "lane-c")
+    (lane / "tracked").write_bytes(b"lane change\n")
+    (lane / "untracked.txt").write_bytes(b"untracked\n")
+    (lane / ".agent_bus").mkdir()
+    assert lifecycle.register_lane(lane, "archive-regression", bus_dir=".agent_bus") is not None
+    (primary / "tracked").write_bytes(b"a stashed change\n")
+    agit(primary, "stash", "push", "-q", "-m", "kept stash")
+    if outcome == "refused":
+        os.mkfifo(lane / "pipe")
+    if outcome == "failed proof":
+        writer = lifecycle.write_lane_archive
+
+        def damaging(folder, content, lane_info):
+            written = writer(folder, content, lane_info)
+            flip_byte(folder / lifecycle.LANE_CONTENTS / blob_of(primary, b"untracked\n"))
+            return written
+
+        monkeypatch.setattr(lifecycle, "write_lane_archive", damaging)
+    archives = primary / ".git" / lifecycle.LANE_ARCHIVES
+    earlier = {name: tree_state(archives / name) for name in os.listdir(archives)}
+    before = tree_state(primary.parent, skip=[archives])
+    if outcome == "archived":
+        made = archive(primary, "lane-c")
+        assert archives_of(primary) == sorted([*earlier, Path(made["archive"]).name])
+    else:
+        expected = lifecycle.LaneArchiveRefused if outcome == "refused" else lifecycle.LaneArchiveFailed
+        with pytest.raises(expected) as raised:
+            archive(primary, "lane-c")
+        assert archives_of(primary) == sorted(earlier)
+        assert getattr(raised.value, "leftovers", []) == []
+    assert {name: tree_state(archives / name) for name in earlier} == earlier
+    assert tree_state(primary.parent, skip=[archives]) == before
+
+
+def fault_lane(primary):
+    """The lane of case (d) and the objects and contents that its faults name."""
+    holder = add_lane(primary, "holder")
+    (holder / "kept.txt").write_bytes(b"kept by another branch only\n")
+    agit(holder, "add", "kept.txt")
+    agit(holder, "commit", "-qm", "another lane's commit")
+    lane = add_lane(primary, "lane-d")
+    (lane / "own.txt").write_bytes(b"own\n")
+    agit(lane, "add", "own.txt")
+    agit(lane, "commit", "-qm", "own")
+    head = gout(lane, "rev-parse", "HEAD")
+    orig_only, _ = loose_commit(lane, head, "orig only")
+    agit(lane, "update-ref", "--no-deref", "ORIG_HEAD", orig_only)
+    fetch_only, _ = loose_commit(lane, head, "fetch only")
+    origin = primary.parent / "origin.git"
+    agit(lane, "push", "-q", str(origin), fetch_only + ":refs/heads/lane-d-fetched")
+    agit(lane, "fetch", "-q", str(origin), "refs/heads/lane-d-fetched")
+    (lane / "sub" / "a.txt").write_bytes(b"staged only\n")
+    (lane / "sub" / "deep" / "cached.txt").write_bytes(b"only the index caches the trees above it\n")
+    agit(lane, "add", "sub/a.txt", "sub/deep/cached.txt")
+    cached_tree = gout(lane, "write-tree")
+    (lane / "kept.txt").write_bytes(b"kept by another branch only\n")
+    (lane / "empty").mkdir()
+    os.symlink("tracked", lane / "link")
+    return dict(lane=lane, orig_only=orig_only, fetch_only=fetch_only, cached_tree=cached_tree,
+                staged=gout(lane, "rev-parse", ":sub/a.txt"), other_commit=gout(holder, "rev-parse", "HEAD"),
+                dev_parent=gout(primary, "rev-parse", "origin/dev~1"),
+                kept=gout(holder, "rev-parse", "HEAD:kept.txt"), third=gout(primary, "rev-parse", "origin/dev:third.txt"))
+
+
+def drop_lane_entry(rel):
+    def change(content, facts):
+        del content["lane_entries"][rel]
+    return change
+
+
+def drop_git_folder_file(rel):
+    def change(content, facts):
+        entry = content["git_entries"].pop(rel)
+        if all(other.get("oid") != entry["oid"] for other in content["git_entries"].values()):
+            del content["git_contents"][entry["oid"]]
+    return change
+
+
+def head_names_another_branch(content, facts):
+    content["head"] = dict(content["head"], branch="refs/heads/elsewhere")
+
+
+def head_names_a_dev_commit(content, facts):
+    content["head"] = dict(content["head"], commit=facts["dev_parent"])
+
+
+def pack_without(key):
+    def change(content, facts):
+        content["objects"].remove(facts[key])
+    return change
+
+
+def pack_with(key):
+    def change(content, facts):
+        content["objects"].append(facts[key])
+    return change
+
+
+def kept_content_not_stored(content, facts):
+    del content["stored"][facts["kept"]]
+
+
+def dev_content_stored(content, facts):
+    content["stored"][facts["third"]] = "third.txt"
+
+
+FITTING_FAULTS = {
+    "lane list lacks a file of dev history": (
+        drop_lane_entry("third.txt"), lambda f: 'the entry "third.txt" is only in the lane'),
+    "lane list lacks an empty folder": (
+        drop_lane_entry("empty"), lambda f: 'the entry "empty" is only in the lane'),
+    "git folder list lacks a file": (
+        drop_git_folder_file("gitdir"), lambda f: "the entry \"gitdir\" is only in the lane's Git folder"),
+    "HEAD names another branch": (head_names_another_branch, lambda f: "HEAD does not fit the archive"),
+    "HEAD names a commit of dev history": (head_names_a_dev_commit, lambda f: "HEAD does not fit the archive"),
+    "pack lacks an object only the index names": (
+        pack_without("staged"), lambda f: f'The object {f["staged"]}, which the index entry "sub/a.txt" names, is missing'),
+    "pack lacks an object only ORIG_HEAD names": (
+        pack_without("orig_only"), lambda f: f"The object {f['orig_only']}, which ORIG_HEAD names, is missing"),
+    "pack lacks an object only FETCH_HEAD names": (
+        pack_without("fetch_only"), lambda f: f"The object {f['fetch_only']}, which line 1 of FETCH_HEAD names, is missing"),
+    "pack lacks a tree only the index caches": (
+        pack_without("cached_tree"),
+        lambda f: f"The object {f['cached_tree']}, which a tree that the index caches names, is missing"),
+    "pack holds a commit of dev history": (
+        pack_with("dev_parent"),
+        lambda f: f"The pack holds the object {f['dev_parent']} in excess: the history of origin/dev holds it"),
+    "pack holds a commit of another lane": (
+        pack_with("other_commit"),
+        lambda f: f"The pack holds the object {f['other_commit']} in excess: nothing that the lane names reaches it"),
+    "untracked content that another branch holds is not stored": (
+        kept_content_not_stored,
+        lambda f: 'The content of the entry "kept.txt" is missing: neither the archive nor the history of origin/dev holds it'),
+    "content of dev history is stored": (
+        dev_content_stored,
+        lambda f: f"The archive stores the content {f['third']} in excess: the history of origin/dev holds it"),
+}
+
+
+@pytest.mark.parametrize("fault", list(FITTING_FAULTS))
+def test_archive_with_one_fault_and_fitting_hashes_gets_no_name(archive_repo, monkeypatch, fault):
+    # Case (d), second part: written from faulty content, the lists and the
+    # pack have hashes that fit them, so only the checks behind the hashes see it.
+    primary = archive_repo
+    facts = fault_lane(primary)
+    change, expected = FITTING_FAULTS[fault]
+    first_reading = lifecycle.lane_archive_content
+
+    def faulty(*args, **kwargs):
+        content = first_reading(*args, **kwargs)
+        change(content, facts)
+        return content
+
+    monkeypatch.setattr(lifecycle, "lane_archive_content", faulty)
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        archive(primary, "lane-d")
+    assert expected(facts) in str(failed.value), str(failed.value)
+    assert failed.value.leftovers == [] and archives_of(primary) is None
+
+
+@pytest.mark.parametrize("damage", ["stored file byte", "link target in the list", "lane content in excess",
+                                    "Git folder content in excess", "entry of no archive part"])
+def test_archive_damaged_between_writing_and_proof_gets_no_name(archive_repo, monkeypatch, damage):
+    # Case (d), first part, and contents or entries that the writing did not make.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-d2")
+    (lane / "untracked.txt").write_bytes(b"untracked content\n")
+    os.symlink("tracked", lane / "link")
+    stored, extra = blob_of(primary, b"untracked content\n"), blob_of(primary, b"in excess\n")
+    writer = lifecycle.write_lane_archive
+
+    def damaging(folder, content, lane_info):
+        written = writer(folder, content, lane_info)
+        if damage == "stored file byte":
+            flip_byte(folder / lifecycle.LANE_CONTENTS / stored)
+        elif damage == "link target in the list":
+            listed = json.loads((folder / lifecycle.LANE_LIST).read_bytes())
+            listed["entries"]["link"]["target"] = "elsewhere"
+            (folder / lifecycle.LANE_LIST).write_bytes(fleet.encoded(listed))
+        elif damage == "lane content in excess":
+            (folder / lifecycle.LANE_CONTENTS / extra).write_bytes(b"in excess\n")
+        elif damage == "Git folder content in excess":
+            (folder / lifecycle.GIT_FOLDER_CONTENTS / extra).write_bytes(b"in excess\n")
+        else:
+            (folder / "extra.txt").write_bytes(b"in excess\n")
+        return written
+
+    monkeypatch.setattr(lifecycle, "write_lane_archive", damaging)
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        archive(primary, "lane-d2")
+    expected = {
+        "stored file byte": 'The entry "untracked.txt" of the lane does not fit its list: its content is another one',
+        "link target in the list": "The lane list does not have the hash that names it",
+        "lane content in excess": f"The archive stores the content {extra} in excess: no entry of the lane's list has it",
+        "Git folder content in excess": (f"The archive stores the content {extra} in excess: no entry of the Git "
+                                         "folder's list has it"),
+        "entry of no archive part": 'The archive holds an entry of no archive part: "extra.txt"'}[damage]
+    assert expected in str(failed.value), str(failed.value)
+    assert failed.value.leftovers == [] and archives_of(primary) is None
+
+
+@pytest.mark.parametrize("fault", ["pack lacks an object only the index names", "pack holds a commit of another lane",
+                                   "untracked content that another branch holds is not stored"])
+def test_restore_proves_what_it_rebuilds_even_from_an_archive_that_no_proof_named(archive_repo, monkeypatch, fault):
+    # RESTORE's own first and third parts of the proof, for an archive that got its name without one.
+    primary = archive_repo
+    facts = fault_lane(primary)
+    change, expected = FITTING_FAULTS[fault]
+    first_reading = lifecycle.lane_archive_content
+
+    def faulty(*args, **kwargs):
+        content = first_reading(*args, **kwargs)
+        change(content, facts)
+        return content
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "lane_archive_content", faulty)
+        patch.setattr(lifecycle, "prove_lane_archive", lambda *args: dict(pack_objects=None))
+        made = archive(primary, "lane-d")
+    assert made["state"] == "ARCHIVED"
+    target = primary.parent / "restored"
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        lifecycle.restore_lane_archive(primary, Path(made["archive"]).name, target)
+    assert expected(facts) in str(failed.value), str(failed.value)
+    assert failed.value.leftovers == [] and not os.path.lexists(target)
+    assert not [n for n in os.listdir(primary.parent) if n.startswith("restored.tmp-")]
+
+
+class MountedStat:
+    """An os.lstat result with another device, as the top of a mounted file system has."""
+
+    def __init__(self, info):
+        self.info = info
+        self.st_dev = info.st_dev + 1
+
+    def __getattr__(self, name):
+        return getattr(self.info, name)
+
+
+@contextmanager
+def mounted(folder):
+    """Let folder look, to os.lstat, like the top of another file system."""
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        return MountedStat(info) if os.fspath(path) == os.fspath(folder) else info
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "lstat", lstat)
+        yield
+
+
+REFUSALS = [
+    "no such lane", "a path", "a path through the lanes", "a folder that is no registered worktree",
+    "a copy of a lane", "a Git folder that names another place", "a shallow repository",
+    "a repository without an old commit of dev", "a named pipe", "a folder on another file system",
+    "an extended attribute", "a resource fork", "an immutable file", "an access list",
+    "a file its owner cannot read", "a folder its owner cannot write", "a .git folder below the top",
+    "a .Git file below the top", "a bare repository below the top", "a HEAD that stands for no commit",
+    "an object of ORIG_HEAD that Git lacks", "an object of the index that Git lacks",
+    "a rebase stopped halfway with saved changes",
+]
+
+
+def refused_case(primary, case, request):
+    """Set up one reason of case (e): the repository and name to give, the words of the reason."""
+    root, lanes = primary.parent, primary / ".scratch" / "worktrees"
+    setup = dict(repo=primary, name="lane-e", during=nullcontext())
+    if case == "no such lane":
+        return dict(setup, name="nothing-here", expected='There is no lane folder "nothing-here"')
+    if case == "a shallow repository":
+        shallow = root / "shallow" / "WorkingRCX"
+        agit(root, "clone", "-q", "--depth", "1", "--branch", "dev", (root / "origin.git").as_uri(), str(shallow))
+        add_lane(shallow, "lane-e")
+        return dict(setup, repo=shallow, expected="The repository is shallow")
+    if case == "a folder that is no registered worktree":
+        (lanes / "plain").mkdir(parents=True)
+        (lanes / "plain" / "file.txt").write_bytes(b"plain\n")
+        return dict(setup, name="plain", expected='The folder "plain" is no registered worktree of this repository')
+    lane = add_lane(primary, "lane-e")
+    admin = git_folder(lane)
+    if case == "a path":
+        return dict(setup, name=str(lane), expected="not by a path")
+    if case == "a path through the lanes":
+        return dict(setup, name="../worktrees/lane-e", expected="not by a path")
+    if case == "a copy of a lane":
+        shutil.copytree(lane, lanes / "copy", symlinks=True)
+        return dict(setup, name="copy", expected='The Git folder of the lane "copy" names another place')
+    if case == "a Git folder that names another place":
+        (admin / "gitdir").write_text(str(root / "elsewhere" / ".git") + "\n")
+        return dict(setup, expected='The Git folder of the lane "lane-e" names another place')
+    if case == "a repository without an old commit of dev":
+        oid = gout(primary, "rev-parse", "origin/dev~3")
+        loose = primary / ".git" / "objects" / oid[:2] / oid[2:]
+        assert loose.is_file(), loose
+        loose.unlink()
+        return dict(setup, expected="is not whole in this repository")
+    if case == "a named pipe":
+        os.mkfifo(lane / "pipe")
+        return dict(setup, expected='The entry "pipe" of the lane is no file, folder or link')
+    if case == "a folder on another file system":
+        (lane / "mounted").mkdir()
+        (lane / "mounted" / "file.txt").write_bytes(b"on another file system\n")
+        return dict(setup, during=mounted(lane / "mounted"),
+                    expected='The entry "mounted" of the lane lies on another file system')
+    if case == "an extended attribute":
+        name = set_extended_attribute(lane / "tracked")
+        return dict(setup, expected=f'The entry "tracked" of the lane has the extended attribute "{name}"')
+    if case == "a resource fork":
+        if sys.platform != "darwin":
+            pytest.skip("a resource fork is an extended attribute of macOS")
+        set_extended_attribute(lane / "tracked", "com.apple.ResourceFork")
+        return dict(setup, expected='The entry "tracked" of the lane has the extended attribute "com.apple.ResourceFork"')
+    if case == "an immutable file":
+        if not hasattr(os, "chflags"):
+            pytest.skip("file flags are a BSD and macOS feature")
+        frozen = lane / "frozen.txt"
+        frozen.write_bytes(b"frozen\n")
+        os.chflags(frozen, stat.UF_IMMUTABLE)
+        request.addfinalizer(lambda: os.chflags(frozen, 0))
+        return dict(setup, expected='The entry "frozen.txt" of the lane has file flags')
+    if case == "an access list":
+        shared = lane / "shared.txt"
+        shared.write_bytes(b"shared\n")
+        if sys.platform == "darwin":
+            subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(shared)], check=True)
+            return dict(setup, expected='The entry "shared.txt" of the lane has an access list')
+        if shutil.which("setfacl") is None or subprocess.run(
+                ["setfacl", "-m", "u:root:r", str(shared)], capture_output=True).returncode:
+            pytest.skip("no access lists can be set here")
+        return dict(setup, expected='The entry "shared.txt" of the lane has the extended attribute "system.posix_acl_access"')
+    if case == "a file its owner cannot read":
+        (lane / "secret.txt").write_bytes(b"secret\n")
+        (lane / "secret.txt").chmod(0o200)
+        return dict(setup, expected='The owner of the file "secret.txt" of the lane cannot read it')
+    if case == "a folder its owner cannot write":
+        (lane / "kept").mkdir()
+        (lane / "kept").chmod(0o500)
+        request.addfinalizer(lambda: (lane / "kept").chmod(0o700))
+        return dict(setup, expected='The owner of the folder "kept" of the lane cannot read, write and enter it')
+    if case == "a .git folder below the top":
+        agit(lane, "init", "-q", str(lane / "vendor" / "nested"))
+        return dict(setup, expected='The lane holds a repository of its own: the entry "vendor/nested/.git"')
+    if case == "a .Git file below the top":
+        (lane / "sub" / ".Git").write_bytes(b"gitdir: /nowhere\n")
+        return dict(setup, expected='The lane holds a repository of its own: the entry "sub/.Git"')
+    if case == "a bare repository below the top":
+        agit(lane, "init", "-q", "--bare", str(lane / "deps" / "bare.git"))
+        return dict(setup, expected=('The lane holds a repository of its own: the folder "deps/bare.git" '
+                                     "has HEAD, objects and refs"))
+    if case == "a HEAD that stands for no commit":
+        agit(lane, "symbolic-ref", "HEAD", "refs/heads/unborn-lane")
+        return dict(setup, expected='The HEAD of the lane "lane-e" stands for no commit')
+    if case == "an object of ORIG_HEAD that Git lacks":
+        missing = "ab" * (len(gout(lane, "rev-parse", "HEAD")) // 2)
+        (admin / "ORIG_HEAD").write_text(missing + "\n")
+        return dict(setup, expected=f"Git lacks the object {missing} that ORIG_HEAD names")
+    if case == "an object of the index that Git lacks":
+        (lane / "staged.txt").write_bytes(b"staged, then lost\n")
+        agit(lane, "add", "staged.txt")
+        oid = gout(lane, "rev-parse", ":staged.txt")
+        (primary / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+        return dict(setup, expected=f'Git lacks the object {oid} that the index entry "staged.txt" names')
+    assert case == "a rebase stopped halfway with saved changes"
+    (lane / "clash.txt").write_bytes(b"lane side\n")
+    agit(lane, "add", "clash.txt")
+    agit(lane, "commit", "-qm", "lane side")
+    upstream, _ = loose_commit(lane, "origin/dev", "upstream side", [("clash.txt", b"upstream side\n")])
+    (lane / "tracked").write_bytes(b"a change that the rebase saves\n")
+    assert agit(lane, "rebase", "--autostash", upstream, check=False).returncode != 0
+    assert (admin / "rebase-merge" / "autostash").is_file()
+    return dict(setup, expected="The Git folder holds")
+
+
+@pytest.mark.parametrize("case", REFUSALS)
+def test_archive_refuses_before_writing_and_a_dry_run_says_the_same(archive_repo, request, case):
+    # Case (e).
+    setup = refused_case(archive_repo, case, request)
+    root = archive_repo.parent
+    before = tree_state(root)
+    with setup["during"]:
+        with pytest.raises(lifecycle.LaneArchiveRefused) as refused:
+            archive(setup["repo"], setup["name"])
+        with pytest.raises(lifecycle.LaneArchiveRefused) as dry:
+            archive(setup["repo"], setup["name"], dry_run=True)
+    assert setup["expected"] in str(refused.value), str(refused.value)
+    assert str(dry.value) == str(refused.value)
+    assert tree_state(root) == before and archives_of(setup["repo"]) is None
+
+
+def test_new_archive_of_a_lane_with_an_earlier_lanes_name_gets_its_own_name_and_the_old_stays(archive_repo):
+    # Case (f).
+    primary = archive_repo
+    lane = add_lane(primary, "lane-f")
+    (lane / "first.txt").write_bytes(b"the first lane of this name\n")
+    old = Path(archive(primary, "lane-f")["archive"])
+    old_state = tree_state(old)
+    agit(primary, "worktree", "remove", "--force", str(lane))
+    agit(primary, "branch", "-D", "lane-f")
+    lane = add_lane(primary, "lane-f", branch="lane-f-again")
+    (lane / "second.txt").write_bytes(b"the second lane of this name\n")
+    new = Path(archive(primary, "lane-f")["archive"])
+    assert new.name != old.name and new.name.startswith("lane-f+") and old.name.startswith("lane-f+")
+    assert archives_of(primary) == sorted([old.name, new.name])
+    assert tree_state(old) == old_state
+
+
+def test_archive_never_replaces_what_has_its_name_by_now(archive_repo, monkeypatch):
+    # Case (f): an archive with the very same name appears right before the last step.
+    primary = archive_repo
+    add_lane(primary, "lane-f2")
+    real = lifecycle.rename_no_replace
+
+    def racing(source, target):
+        target.mkdir()
+        (target / "earlier").write_bytes(b"an earlier archive\n")
+        real(source, target)
+
+    monkeypatch.setattr(lifecycle, "rename_no_replace", racing)
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        archive(primary, "lane-f2")
+    assert "exists already; it stays as it is" in str(failed.value) and failed.value.leftovers == []
+    (name,) = archives_of(primary)
+    assert tree_state(primary / ".git" / lifecycle.LANE_ARCHIVES / name)["earlier"][2] == b"an earlier archive\n"
+
+
+@pytest.mark.parametrize("via", ["command line", "in process"])
+def test_dry_run_prints_what_the_archive_would_hold_and_changes_nothing(archive_repo, via):
+    # Case (g), through the command line and through the call itself.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-g")
+    (lane / "own.txt").write_bytes(b"own\n")
+    agit(lane, "add", "own.txt")
+    agit(lane, "commit", "-qm", "own")
+    (lane / "untracked.txt").write_bytes(b"would be stored\n")
+    expected = set(gout(lane, "rev-list", "--objects", "--no-object-names", "HEAD", "^origin/dev").split())
+    registration = agit(primary, "worktree", "list", "--porcelain", "-z").stdout
+    before = tree_state(primary.parent)
+    if via == "command line":
+        code, shown, _ = archive_cli(primary, "--archive-lane", "lane-g", "--reason", "a dry run", "--dry-run")
+        assert code == 0, shown
+    else:
+        shown = archive(primary, "lane-g", reason="a dry run", dry_run=True)
+    assert (shown["state"], shown["archive"], shown["reason"]) == ("DRY_RUN", None, "a dry run"), shown
+    assert shown["stored_files"] == [".git", "own.txt", "untracked.txt"]
+    assert set(shown["objects"]) == expected and shown["pack_objects"] == len(expected)
+    assert shown["limit"] == lifecycle.LANE_ARCHIVE_LIMIT
+    assert tree_state(primary.parent) == before and archives_of(primary) is None
+    assert agit(primary, "worktree", "list", "--porcelain", "-z").stdout == registration
+
+
+# The published dry run, as the session script lists it; the guide gives the
+# same command and says that a dry run writes nothing.
+PUBLISHED_ARCHIVE_COMMAND = ("python3 mu/tools/executors/worktree_lifecycle.py --archive-lane <lane folder name> "
+                             "--reason <words> [--dry-run]")
+# Each of these would keep the regression below from seeing a bytecode write:
+# the validation harness exports PYTHONDONTWRITEBYTECODE=1, a cache prefix
+# moves bytecode out of the copy, PYTHONSAFEPATH takes the script's folder off
+# sys.path, PYTHONPATH could load a module from elsewhere than the copy, and
+# PYTHONOPTIMIZE makes Python look for bytecode under other names.
+BYTECODE_HIDERS = ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONSAFEPATH", "PYTHONPATH",
+                   "PYTHONOPTIMIZE")
+
+
+def test_published_dry_run_command_leaves_stale_bytecode_of_its_modules_as_it_is(archive_repo):
+    # Case (g) for the command as published: python3 without -B, in an
+    # environment in which Python writes bytecode. A copy of the executors in
+    # the fixture's main checkout keeps the repository's layout; each of its
+    # modules has bytecode that no longer fits its source, in a __pycache__
+    # that Python may write. Importing such a module rewrites its bytecode
+    # unless writing bytecode is switched off.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-g")
+    (lane / "untracked.txt").write_bytes(b"would be stored\n")
+    script = (REPO_ROOT / "mu" / "tools" / "session" / "rcx_session_protocol.sh").read_text(encoding="utf-8")
+    guide = (REPO_ROOT / "mu" / "docs" / "agents" / "WorktreeLifecycle.v0.md").read_text(encoding="utf-8")
+    assert f'echo "    - {PUBLISHED_ARCHIVE_COMMAND}"' in script
+    assert ("`worktree_lifecycle.py --archive-lane <lane folder name> --reason <words>` makes a proven archive of "
+            "one lane; with `--dry-run` it makes the same checks, prints what the archive would hold and writes "
+            "nothing.") in " ".join(guide.split())
+    command = shlex.split(PUBLISHED_ARCHIVE_COMMAND.replace("<lane folder name>", "lane-g").replace(
+        "<words>", shlex.quote("the published dry run")).replace("[--dry-run]", "--dry-run"))
+    assert command[:2] == ["python3", "mu/tools/executors/worktree_lifecycle.py"]
+    copy, tag = primary / "mu" / "tools" / "executors", sys.implementation.cache_tag
+    assert tag, "this Python keeps no bytecode"
+    copy.mkdir(parents=True)
+    stale = {}
+    for source in sorted(ARCHIVE_TOOL.parent.glob("*.py")):
+        module, compiled = copy / source.name, copy / "__pycache__" / f"{source.stem}.{tag}.pyc"
+        shutil.copyfile(source, module)
+        earlier = time.time() - 3600
+        os.utime(module, (earlier, earlier))
+        py_compile.compile(str(module), cfile=str(compiled), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        with module.open("ab") as handle:
+            handle.write(b"\n# changed after its bytecode was written\n")
+        stale[compiled] = compiled.read_bytes()
+    env = {k: v for k, v in archive_environment().items() if k not in BYTECODE_HIDERS}
+    before = tree_state(primary.parent)
+    run = subprocess.run([sys.executable, *command[1:]], cwd=primary, env=env, capture_output=True, text=True,
+                         timeout=300)
+    assert run.returncode == 0, run.stderr
+    shown = json.loads(run.stdout)
+    assert (shown["state"], shown["archive"], shown["reason"]) == ("DRY_RUN", None, "the published dry run"), shown
+    after = tree_state(primary.parent)
+    assert sorted(rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)) == []
+    assert sorted(os.listdir(copy / "__pycache__")) == sorted(path.name for path in stale)
+    # Control: in the same copy and environment, importing the module as a
+    # library refreshes the stale bytecode of the module and of both of its
+    # siblings, so Python writes bytecode here; and the import leaves the
+    # importer's setting as it is.
+    program = "import sys, worktree_lifecycle; print(sys.dont_write_bytecode)"
+    control = subprocess.run([sys.executable, "-c", program], cwd=copy, env=env, capture_output=True, text=True,
+                             timeout=300)
+    assert (control.returncode, control.stdout) == (0, "False\n"), control.stderr
+    refreshed = {path.name for path, data in stale.items() if path.read_bytes() != data}
+    assert {f"{name}.{tag}.pyc" for name in ("worktree_lifecycle", "workingrcx_fleet_apply",
+                                             "workingrcx_fleet_census")} <= refreshed, refreshed
+
+
+@pytest.mark.parametrize("change", ["content", "modification time", "extended attribute", "added", "removed",
+                                    "branch", "content before the writing"])
+def test_lane_changed_between_its_readings_gets_no_archive(archive_repo, monkeypatch, tmp_path, change):
+    # Case (h): the change comes after the first reading and the writing, before the proof reads again.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-h")
+    (lane / "work.txt").write_bytes(b"work\n")
+    if change == "extended attribute":
+        probe = tmp_path / "attribute-probe"
+        probe.write_bytes(b"")
+        set_extended_attribute(probe)
+    writer = lifecycle.write_lane_archive
+
+    def changing(folder, content, lane_info):
+        written = writer(folder, content, lane_info)
+        work = lane / "work.txt"
+        if change == "content":
+            work.write_bytes(b"other work\n")
+        elif change == "modification time":
+            info = work.stat()
+            os.utime(work, ns=(info.st_atime_ns, info.st_mtime_ns + 10 ** 9))
+        elif change == "extended attribute":
+            set_extended_attribute(work)
+        elif change == "added":
+            (lane / "added.txt").write_bytes(b"added\n")
+        elif change == "removed":
+            work.unlink()
+        else:
+            agit(primary, "update-ref", "refs/heads/lane-h", gout(primary, "rev-parse", "origin/dev~1"))
+        return written
+
+    reader = lifecycle.lane_archive_content
+
+    def changing_early(*args, **kwargs):
+        content = reader(*args, **kwargs)
+        (lane / "work.txt").write_bytes(b"other work\n")
+        return content
+
+    expected = {"content before the writing": 'The entry "work.txt" changed after the lane was read',
+                "content": 'the entry "work.txt" is not equal',
+                "modification time": 'the entry "work.txt" is not equal (mtime_ns)',
+                "extended attribute": 'The entry "work.txt" of the lane has the extended attribute',
+                "added": 'the entry "added.txt" is only in the lane',
+                "removed": 'the entry "work.txt" is only in the rebuilt copy',
+                "branch": "HEAD does not fit the archive"}[change]
+    with monkeypatch.context() as patch:
+        if change == "content before the writing":
+            patch.setattr(lifecycle, "lane_archive_content", changing_early)
+        else:
+            patch.setattr(lifecycle, "write_lane_archive", changing)
+        with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+            archive(primary, "lane-h")
+    assert expected in str(failed.value), str(failed.value)
+    assert failed.value.leftovers == [] and archives_of(primary) is None
+    if change == "extended attribute":
+        with pytest.raises(lifecycle.LaneArchiveRefused) as refused:
+            archive(primary, "lane-h")
+        assert expected in str(refused.value)
+    else:
+        assert archive(primary, "lane-h")["state"] == "ARCHIVED"
+
+
+def test_archive_interrupted_before_its_name_leaves_none_and_can_be_made_again(archive_repo, monkeypatch):
+    # Case (i), before the rename.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-i")
+    (lane / "work.txt").write_bytes(b"work\n")
+
+    def interrupted(source, target):
+        raise Interruption()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "rename_no_replace", interrupted)
+        with pytest.raises(Interruption):
+            archive(primary, "lane-i")
+    (left,) = archives_of(primary)
+    assert left.startswith(".tmp-lane-i+")
+    made = archive(primary, "lane-i")
+    assert archives_of(primary) == sorted([left, Path(made["archive"]).name])
+
+
+def test_archive_interrupted_after_its_name_is_a_proven_archive(archive_repo, monkeypatch):
+    # Case (i), after the rename.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-i2")
+    (lane / "work.txt").write_bytes(b"work\n")
+    lane_state = tree_state(lane)
+    real = lifecycle.rename_no_replace
+
+    def interrupted(source, target):
+        real(source, target)
+        raise Interruption()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "rename_no_replace", interrupted)
+        with pytest.raises(Interruption):
+            archive(primary, "lane-i2")
+    (name,) = archives_of(primary)
+    restored = lifecycle.restore_lane_archive(primary, name, primary.parent / "restored")
+    assert restored_state(restored["folder"], restored["git_file_name"]) == lane_state
+    again = archive(primary, "lane-i2")
+    assert archives_of(primary) == sorted([name, Path(again["archive"]).name])
+
+
+@pytest.fixture
+def restorable(archive_repo):
+    """An archive of a lane with a commit of its own, a changed and an untracked file and a link."""
+    from types import SimpleNamespace
+    primary = archive_repo
+    lane = add_lane(primary, "lane-r")
+    (lane / "own.txt").write_bytes(b"own commit\n")
+    agit(lane, "add", "own.txt")
+    agit(lane, "commit", "-qm", "own")
+    (lane / "tracked").write_bytes(b"changed in the lane\n")
+    (lane / "untracked.txt").write_bytes(b"untracked\n")
+    os.symlink("tracked", lane / "link")
+    folder = Path(archive(primary, "lane-r")["archive"])
+    return SimpleNamespace(primary=primary, lane=lane, root=primary.parent, archive=folder, name=folder.name,
+                           state=tree_state(lane), listed=json.loads((folder / lifecycle.LANE_LIST).read_bytes()))
+
+
+RESTORE_REFUSALS = [
+    "into a folder that exists", "into a folder inside another lane", "into a folder inside another repository",
+    "into a folder inside a bare repository", "another link target in the lane list",
+    "a wrong byte in the list of the Git folder", "a wrong byte in the pack", "an origin/dev commit that Git lacks",
+    "an archive renamed to another lane's name",
+]
+
+
+@pytest.mark.parametrize("case", RESTORE_REFUSALS)
+def test_restore_refuses_before_writing(restorable, case):
+    # Case (j).
+    r = restorable
+    repo, into, name = r.primary, r.root / "restored", r.name
+    beside = "finds a repository there or above it"
+    if case == "into a folder that exists":
+        into.mkdir()
+        expected = "Something stands at"
+    elif case == "into a folder inside another lane":
+        into, expected = add_lane(r.primary, "other-lane") / "restored", beside
+    elif case == "into a folder inside another repository":
+        agit(r.root, "init", "-q", str(r.root / "other-repo"))
+        into, expected = r.root / "other-repo" / "restored", beside
+    elif case == "into a folder inside a bare repository":
+        agit(r.root, "init", "-q", "--bare", str(r.root / "bare.git"))
+        into, expected = r.root / "bare.git" / "restored", beside
+    elif case == "another link target in the lane list":
+        entries = dict(r.listed["entries"], link=dict(r.listed["entries"]["link"], target="elsewhere"))
+        (r.archive / lifecycle.LANE_LIST).write_bytes(fleet.encoded(dict(r.listed, entries=entries)))
+        expected = "The lane list does not have the hash that names it"
+    elif case == "a wrong byte in the list of the Git folder":
+        flip_byte(r.archive / lifecycle.GIT_FOLDER_LIST)
+        expected = "The list of the Git folder does not have the hash that the lane list names"
+    elif case == "a wrong byte in the pack":
+        flip_byte(r.archive / lifecycle.LANE_PACK)
+        expected = "The pack does not have the hash that the lane list names"
+    elif case == "an archive renamed to another lane's name":
+        name = "lane-other+" + r.name.split("+", 1)[1]
+        r.archive.rename(r.archive.parent / name)
+        expected = "The archive's name and its lane list name another lane or time"
+    else:
+        repo = r.root / "unrelated"
+        agit(r.root, "init", "-q", "-b", "dev", str(repo))
+        (repo / "file.txt").write_bytes(b"an unrelated history\n")
+        agit(repo, "add", "file.txt")
+        agit(repo, "commit", "-qm", "unrelated")
+        shutil.copytree(r.archive, repo / ".git" / lifecycle.LANE_ARCHIVES / r.name)
+        expected = f"Git does not have the origin/dev commit {r.listed['base']['commit']}"
+    before = tree_state(r.root)
+    with pytest.raises(lifecycle.LaneArchiveRefused) as refused:
+        lifecycle.restore_lane_archive(repo, name, into)
+    assert expected in str(refused.value), str(refused.value)
+    assert tree_state(r.root) == before
+
+
+def test_restore_of_an_archive_with_a_damaged_stored_file_names_it_and_leaves_nothing(restorable):
+    # Case (k).
+    r = restorable
+    flip_byte(r.archive / lifecycle.LANE_CONTENTS / blob_of(r.primary, b"untracked\n"))
+    before = sorted(os.listdir(r.root))
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        lifecycle.restore_lane_archive(r.primary, r.name, r.root / "restored")
+    assert 'The entry "untracked.txt" of the lane does not fit its list: its content is another one' in str(failed.value)
+    assert failed.value.leftovers == [] and sorted(os.listdir(r.root)) == before
+
+
+@pytest.mark.parametrize("first_name_taken", [False, True])
+def test_restore_beside_a_successor_lane_registers_nothing_and_changes_no_repository(archive_repo, first_name_taken):
+    # Case (l): another lane has the old path and name, and so the registration
+    # that the restored .git file names.
+    primary = archive_repo
+    lane = add_lane(primary, "lane-l")
+    (lane / "work.txt").write_bytes(b"work\n")
+    if first_name_taken:
+        (lane / ".git.archived").write_bytes(b"a file of the lane with the first name for .git\n")
+    lane_state = tree_state(lane)
+    made = archive(primary, "lane-l")
+    agit(primary, "worktree", "remove", "--force", str(lane))
+    agit(primary, "branch", "-D", "lane-l")
+    successor = add_lane(primary, "lane-l", branch="lane-l-successor")
+    (successor / "tracked").write_bytes(b"the successor's work\n")
+    agit(successor, "add", "tracked")
+    assert (successor / ".git").read_bytes() == lane_state[".git"][2]
+    worktrees = agit(primary, "worktree", "list", "--porcelain", "-z").stdout
+    refs = agit(primary, "for-each-ref", "--format=%(refname)%00%(objectname)").stdout
+    before = tree_state(primary)
+    target = primary.parent / "restored"
+    restored = lifecycle.restore_lane_archive(primary, Path(made["archive"]).name, target)
+    name = ".git.archived-2" if first_name_taken else ".git.archived"
+    assert restored["git_file_name"] == name
+    assert restored_state(target, name) == lane_state
+    for where in (target, target / lifecycle.RESTORED_LANE, target / lifecycle.RESTORED_GIT_FOLDER):
+        for args in (("status",), ("log", "-1"), ("add", "--all")):
+            process = agit(where, *args, check=False, LC_ALL="C")
+            assert process.returncode == 128 and b"not a git repository" in process.stderr, (where, args)
+    assert tree_state(primary) == before
+    assert agit(primary, "worktree", "list", "--porcelain", "-z").stdout == worktrees
+    assert agit(primary, "for-each-ref", "--format=%(refname)%00%(objectname)").stdout == refs
+
+
+def test_restore_ends_with_an_error_where_git_would_take_the_restored_git_folder_for_a_repository(restorable):
+    # Case (l)'s promise where the folder that is to hold the new one has objects
+    # and refs folders but is no repository: the copy of the Git folder names it
+    # as its common folder (../..), so Git would take that copy for a repository.
+    r = restorable
+    holder = r.root / "holder"
+    (holder / "objects").mkdir(parents=True)
+    (holder / "refs").mkdir()
+    assert agit(holder, "rev-parse", "--git-dir", check=False).returncode == 128
+    before = tree_state(r.root)
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        lifecycle.restore_lane_archive(r.primary, r.name, holder / "restored")
+    message = str(failed.value)
+    assert "finds a repository there or above it" in message, message
+    assert "/" + lifecycle.RESTORED_GIT_FOLDER + '"' in message, message
+    assert failed.value.leftovers == [] and tree_state(r.root) == before
+
+
+def test_restore_interrupted_before_its_rename_leaves_nothing_at_the_new_place(restorable, monkeypatch):
+    # Case (m), before the rename.
+    r = restorable
+    target = r.root / "restored"
+
+    def interrupted(source, destination):
+        raise Interruption()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "rename_no_replace", interrupted)
+        with pytest.raises(Interruption):
+            lifecycle.restore_lane_archive(r.primary, r.name, target)
+    assert not os.path.lexists(target)
+    assert [n for n in os.listdir(r.root) if n.startswith("restored.tmp-")]
+    restored = lifecycle.restore_lane_archive(r.primary, r.name, target)
+    assert restored_state(target, restored["git_file_name"]) == r.state
+
+
+def test_restore_interrupted_after_its_rename_leaves_a_complete_folder(restorable, monkeypatch):
+    # Case (m), after the rename.
+    r = restorable
+    target = r.root / "restored"
+    real = lifecycle.rename_no_replace
+
+    def interrupted(source, destination):
+        real(source, destination)
+        raise Interruption()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "rename_no_replace", interrupted)
+        with pytest.raises(Interruption):
+            lifecycle.restore_lane_archive(r.primary, r.name, target)
+    assert restored_state(target, ".git.archived") == r.state
+    before = tree_state(r.root)
+    with pytest.raises(lifecycle.LaneArchiveRefused) as refused:
+        lifecycle.restore_lane_archive(r.primary, r.name, target)
+    assert "Something stands at" in str(refused.value) and tree_state(r.root) == before
+
+
+@pytest.mark.parametrize("appears", ["empty folder", "folder with a file", "link to nothing"])
+def test_restore_never_replaces_what_appears_at_the_new_place(restorable, monkeypatch, appears):
+    # Case (n).
+    r = restorable
+    target = r.root / "restored"
+    real = lifecycle.rename_no_replace
+    seen = {}
+
+    def racing(source, destination):
+        if appears == "link to nothing":
+            os.symlink("nothing/here", destination)
+        else:
+            destination.mkdir()
+            if appears == "folder with a file":
+                (destination / "file").write_bytes(b"appeared\n")
+        seen.update(tree_state(destination))
+        real(source, destination)
+
+    monkeypatch.setattr(lifecycle, "rename_no_replace", racing)
+    with pytest.raises(lifecycle.LaneArchiveFailed) as failed:
+        lifecycle.restore_lane_archive(r.primary, r.name, target)
+    assert "Something stands at" in str(failed.value) and "it stays as it is" in str(failed.value)
+    assert failed.value.leftovers == [] and seen and tree_state(target) == seen
+    assert not [n for n in os.listdir(r.root) if n.startswith("restored.tmp-")]
+
+
+@pytest.mark.parametrize("gap", ["shallow", "old version of a file", "old folder", "old commit"])
+def test_restore_refuses_a_repository_whose_dev_history_is_not_whole(restorable, gap):
+    # Case (o).
+    r = restorable
+    repo = r.primary
+    if gap == "shallow":
+        repo = r.root / "shallow"
+        agit(r.root, "clone", "-q", "--depth", "1", "--branch", "dev", (r.root / "origin.git").as_uri(), str(repo))
+        assert gout(repo, "rev-parse", "origin/dev") == r.listed["base"]["commit"]
+        shutil.copytree(r.archive, repo / ".git" / lifecycle.LANE_ARCHIVES / r.name)
+        expected = "The repository is shallow"
+    else:
+        revision = {"old version of a file": "origin/dev~2:sub/deep/old.txt", "old folder": "origin/dev~3^{tree}",
+                    "old commit": "origin/dev~3"}[gap]
+        oid = gout(repo, "rev-parse", revision)
+        loose = repo / ".git" / "objects" / oid[:2] / oid[2:]
+        assert loose.is_file(), loose
+        loose.unlink()
+        expected = "is not whole in this repository"
+    before = tree_state(r.root)
+    with pytest.raises(lifecycle.LaneArchiveRefused) as refused:
+        lifecycle.restore_lane_archive(repo, r.name, r.root / "restored")
+    assert expected in str(refused.value), str(refused.value)
+    assert tree_state(r.root) == before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the two attributes that macOS sets by itself")
+def test_archive_tolerates_the_two_attributes_that_macos_sets_and_does_not_keep_them(archive_repo):
+    primary = archive_repo
+    lane = add_lane(primary, "lane-x")
+    marked = lane / "marked.txt"
+    marked.write_bytes(b"marked\n")
+    for name in ("com.apple.provenance", "com.apple.macl"):
+        subprocess.run(["/usr/bin/xattr", "-w", name, "1", str(marked)], check=True, capture_output=True)
+    made = archive(primary, "lane-x")
+    restored = lifecycle.restore_lane_archive(primary, Path(made["archive"]).name, primary.parent / "restored")
+    names = subprocess.run(["/usr/bin/xattr", str(Path(restored["lane_folder"]) / "marked.txt")],
+                           check=True, capture_output=True, text=True).stdout.split()
+    assert "com.apple.provenance" not in names and "com.apple.macl" not in names
+
+
+def test_command_line_reports_refusal_and_failure_with_exit_code_three(restorable):
+    r = restorable
+    code, refused, _ = archive_cli(r.primary, "--archive-lane", "no-such-lane", "--reason", "command line")
+    assert code == 3 and refused["state"] == "REFUSED", refused
+    assert 'There is no lane folder "no-such-lane"' in refused["reason"]
+    assert archive_cli(r.primary, "--archive-lane", "no-such-lane", "--reason", "command line",
+                       "--dry-run")[:2] == (3, refused)
+    flip_byte(r.archive / lifecycle.LANE_CONTENTS / blob_of(r.primary, b"untracked\n"))
+    code, failed, _ = archive_cli(r.primary, "--restore-archive", r.name, "--into", str(r.root / "restored"))
+    assert code == 3 and failed["state"] == "FAILED" and failed["leftovers"] == [], failed
+    assert 'The entry "untracked.txt" of the lane does not fit its list' in failed["reason"]
+    assert not os.path.lexists(r.root / "restored")
+
+
+def test_lifecycle_command_line_keeps_record_required_and_separates_the_archive_options(capsys):
+    for argv, message in (
+            ([], "the following arguments are required: --record"),
+            (["--dry-run"], "--reason, --dry-run and --into belong to --archive-lane or --restore-archive"),
+            (["--archive-lane", "x"], "--archive-lane requires --reason and excludes --into"),
+            (["--archive-lane", "x", "--reason", "r", "--into", "y"], "--archive-lane requires --reason and excludes --into"),
+            (["--restore-archive", "x"], "--restore-archive requires --into and excludes --reason and --dry-run"),
+            (["--restore-archive", "x", "--into", "y", "--dry-run"], "--restore-archive requires --into"),
+            (["--archive-lane", "x", "--reason", "r", "--record", "y"], "Select one of --archive-lane and --restore-archive"),
+            (["--archive-lane", "x", "--restore-archive", "y", "--reason", "r"], "Select one of --archive-lane")):
+        with pytest.raises(SystemExit) as stopped:
+            lifecycle.main(argv)
+        assert stopped.value.code == 2 and message in capsys.readouterr().err, argv
+
+
+def test_session_protocol_lists_both_archive_commands_among_the_key_pipeline_commands():
+    script = (REPO_ROOT / "mu" / "tools" / "session" / "rcx_session_protocol.sh").read_text(encoding="utf-8")
+    section = script.split("# --- (c)", 1)[1].split("# --- (d)", 1)[0].splitlines()
+    for line in ('echo "    - python3 mu/tools/executors/worktree_lifecycle.py --archive-lane <lane folder name> '
+                 '--reason <words> [--dry-run]"',
+                 'echo "    - python3 mu/tools/executors/worktree_lifecycle.py --restore-archive <archive name> '
+                 '--into <new folder>"'):
+        assert line in section
