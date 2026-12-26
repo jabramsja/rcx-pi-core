@@ -1,25 +1,25 @@
 {
   "wave_id": "workingrcx-compact-lane-archive-2026-12-26",
-  "repeat_run_speedup_ratio": 0.981813,
+  "repeat_run_speedup_ratio": 0.993155,
   "parity_diff_count": 3,
   "net_host_semantic_delta": 0,
-  "step_growth_slope": 0.432716,
+  "step_growth_slope": 0.273191,
   "repeat_run_raw_seconds": [
-    0.424846,
-    0.432716
+    0.271321,
+    0.273191
   ],
   "step_growth_points": [
     {
       "step": 1,
-      "elapsed_seconds": 0.424846
+      "elapsed_seconds": 0.271321
     },
     {
       "step": 2,
-      "elapsed_seconds": 0.857562
+      "elapsed_seconds": 0.544512
     }
   ],
   "parity_diff_source": "tools/checks/check_js_debt.sh",
-  "collection_timestamp_utc": "2026-12-26T20:10:42Z",
+  "collection_timestamp_utc": "2026-12-26T22:19:39Z",
   "collector_version": "2.3.0",
   "comparison_commit": "4f716bd7a58118e81cb529ff040a6cefe4f56fab"
 }

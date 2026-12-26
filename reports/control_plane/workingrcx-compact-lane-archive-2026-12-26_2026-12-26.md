@@ -292,14 +292,10 @@ Each mutant is a copy of all executor modules outside the lane with one change i
 - Evidence command: `PYTHONHASHSEED=0 RCX_CI=1 HYPOTHESIS_PROFILE=ci_fast PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -n 4 --dist worksteal --max-worker-restart=0 --maxfail=0 -p no:cacheprovider --import-mode=importlib -m 'not slow and not fuzzer' mu/tests/tools/test_worktree_lifecycle.py mu/tests/tools/test_session_protocol_imperatives.py --tb=short --durations=20 && python3 tools/checks/enforce_l4_execution_contract.py --staged --wave-id workingrcx-compact-lane-archive-2026-12-26 --wave-class L4_ENABLER`.
 - Evidence delta: (1) Phase B converged on the locked plan at reports/control_plane/workingrcx-compact-lane-archive-2026-12-26_2026-12-26.md. (2) Final pytest gate covered 1 test file(s) from the wave-owned diff. (3) Pre-commit supervisor receipt remains pending for the current staged package. scope_refs: `TASKS.md`, `mu/docs/agents/WorktreeLifecycle.v0.md`, `mu/tests/tools/test_worktree_lifecycle.py`, `mu/tools/executors/worktree_lifecycle.py`, `mu/tools/session/rcx_session_protocol.sh`, `reports/control_plane/workingrcx-compact-lane-archive-2026-12-26_2026-12-26.md`, `reports/deferred/non_blocking/workingrcx-compact-lane-archive-2026-12-26_bridge_nonblockers.md`, `reports/l4_wave_indicators/workingrcx-compact-lane-archive-2026-12-26.json`..
 - Evidence handles:
+  - `candidate_authority_receipt`: `.agent_bus-compact-lane-archive-20261226/meta/candidate_authority_receipts/workingrcx-compact-lane-archive-2026-12-26/commit-pre-supervisor.json`
   - `indicator`: `reports/l4_wave_indicators/workingrcx-compact-lane-archive-2026-12-26.json`
 - Current staged files:
-  - `TASKS.md`
-  - `mu/docs/agents/WorktreeLifecycle.v0.md`
   - `mu/tests/tools/test_worktree_lifecycle.py`
-  - `mu/tools/executors/worktree_lifecycle.py`
-  - `mu/tools/session/rcx_session_protocol.sh`
   - `reports/control_plane/workingrcx-compact-lane-archive-2026-12-26_2026-12-26.md`
-  - `reports/deferred/non_blocking/workingrcx-compact-lane-archive-2026-12-26_bridge_nonblockers.md`
   - `reports/l4_wave_indicators/workingrcx-compact-lane-archive-2026-12-26.json`
 <!-- COMMIT_PATH_TRUTH_REFRESH:end -->

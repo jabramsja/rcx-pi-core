@@ -3433,6 +3433,24 @@ def loose_commit(repo, parent, message, files=()):
     return gout(repo, "commit-tree", tree, "-p", parent, "-m", message), blobs
 
 
+def fetch_only_commit(lane, origin, parent, branch):
+    """A commit of parent's tree that the lane's FETCH_HEAD names and no ref reaches.
+
+    The commit goes to the branch of origin and comes back by a fetch from
+    origin's URL, which writes FETCH_HEAD and no ref. A push to the remote's
+    name sets the remote-tracking branch as well, in every Git version; from
+    Git 2.56 on, so does a push to a URL that exactly one configured remote
+    pushes to, as origin does here. So the push names the remote, and the
+    remote-tracking branch is deleted again.
+    """
+    commit, _ = loose_commit(lane, parent, "fetch only")
+    agit(lane, "push", "-q", "origin", f"{commit}:refs/heads/{branch}")
+    agit(lane, "update-ref", "-d", f"refs/remotes/origin/{branch}", commit)
+    agit(lane, "fetch", "-q", str(origin), f"refs/heads/{branch}")
+    assert gout(lane, "for-each-ref", "--contains", commit) == "", f"a ref reaches the fetch-only commit {commit}"
+    return commit
+
+
 def set_extended_attribute(path, name=None):
     """Give path an extended attribute and return its name; skip where none can be set."""
     if hasattr(os, "setxattr"):
@@ -3481,9 +3499,7 @@ def full_lane(primary, name, variant):
     # A commit that only ORIG_HEAD names and one that only FETCH_HEAD names.
     orig_only, _ = loose_commit(lane, ours, "orig only")
     agit(lane, "update-ref", "--no-deref", "ORIG_HEAD", orig_only)
-    fetch_only, _ = loose_commit(lane, ours, "fetch only")
-    agit(lane, "push", "-q", str(origin), f"{fetch_only}:refs/heads/{name}-fetched")
-    agit(lane, "fetch", "-q", str(origin), f"refs/heads/{name}-fetched")
+    fetch_only = fetch_only_commit(lane, origin, ours, name + "-fetched")
     # A changed file, a file staged and then changed again, untracked and
     # ignored files, an empty folder, a link to nothing, an executable and a
     # read-only file, a name with a space, a line break and an accented letter.
@@ -3653,10 +3669,7 @@ def fault_lane(primary):
     head = gout(lane, "rev-parse", "HEAD")
     orig_only, _ = loose_commit(lane, head, "orig only")
     agit(lane, "update-ref", "--no-deref", "ORIG_HEAD", orig_only)
-    fetch_only, _ = loose_commit(lane, head, "fetch only")
-    origin = primary.parent / "origin.git"
-    agit(lane, "push", "-q", str(origin), fetch_only + ":refs/heads/lane-d-fetched")
-    agit(lane, "fetch", "-q", str(origin), "refs/heads/lane-d-fetched")
+    fetch_only = fetch_only_commit(lane, primary.parent / "origin.git", head, "lane-d-fetched")
     (lane / "sub" / "a.txt").write_bytes(b"staged only\n")
     (lane / "sub" / "deep" / "cached.txt").write_bytes(b"only the index caches the trees above it\n")
     agit(lane, "add", "sub/a.txt", "sub/deep/cached.txt")
