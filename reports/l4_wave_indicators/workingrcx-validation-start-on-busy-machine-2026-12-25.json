@@ -1,0 +1,25 @@
+{
+  "wave_id": "workingrcx-validation-start-on-busy-machine-2026-12-25",
+  "repeat_run_speedup_ratio": 0.989137,
+  "parity_diff_count": 3,
+  "net_host_semantic_delta": 0,
+  "step_growth_slope": 0.245228,
+  "repeat_run_raw_seconds": [
+    0.242564,
+    0.245228
+  ],
+  "step_growth_points": [
+    {
+      "step": 1,
+      "elapsed_seconds": 0.242564
+    },
+    {
+      "step": 2,
+      "elapsed_seconds": 0.487792
+    }
+  ],
+  "parity_diff_source": "tools/checks/check_js_debt.sh",
+  "collection_timestamp_utc": "2026-12-25T23:29:20Z",
+  "collector_version": "2.3.0",
+  "comparison_commit": "57501a5258fc3d44aab21c9c32ef70dc247f33a1"
+}

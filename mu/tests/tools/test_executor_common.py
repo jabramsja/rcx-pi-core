@@ -683,3 +683,177 @@ def test_legacy_tree_cleanup_still_terminates_and_kills_observed_children(monkey
     common.terminate_process_tree(10, settle_seconds=0)
     assert signals == [(pid, signum) for signum in (signal.SIGTERM, signal.SIGKILL)
                        for pid in (13, 12, 10)]
+
+
+GRAPH_QUERY = ["ps", "-axo", "pid=,ppid="]
+IDENTITY_QUERY = ["ps", "axeww", "-o", "pid=,ppid=,lstart=,stat=,command="]
+# Each movement that a look which works can see, with the reason dev gives it.
+MOVEMENT_REASONS = {
+    "reparented-between-queries": "process ancestry changed between observations",
+    "reparented-between-samples": "process identity changed during observation",
+    "born-between-queries": "live process missing from process observation",
+    "missing-from-first-query": "live process missing from process observation",
+}
+# CASES (a): each movement, with the answer the probe of the missing row gets.
+WORKED_LOOKS = [
+    ("reparented-between-queries", "lives"),
+    ("reparented-between-samples", "lives"),
+    ("born-between-queries", "lives"),
+    ("missing-from-first-query", "lives"),
+    ("missing-from-first-query", "not-permitted"),
+]
+PROBE_ERRORS = {
+    "not-permitted": lambda: PermissionError(errno.EPERM, "Operation not permitted"),
+    "einval": lambda: OSError(errno.EINVAL, "Invalid argument"),
+    "overflow": lambda: OverflowError("signed integer is greater than maximum"),
+}
+
+
+def fixed_column_rows(run, selection):
+    """Read real process rows from fixed columns only: pid, ppid, start, state.
+
+    No command or environment column is read, so no value can hold a newline
+    or an extra space, and every row splits into exactly eight fields.
+    """
+    listed = run(["ps", *selection, "pid=,ppid=,lstart=,stat="], capture_output=True, text=True,
+                 check=True, timeout=5, env={**os.environ, "LC_ALL": "C"})
+    rows = {}
+    for line in listed.stdout.splitlines():
+        fields = line.split()
+        assert len(fields) == 8 and int(fields[0]) not in rows, line
+        rows[int(fields[0])] = [int(fields[1]), " ".join(fields[2:7]), fields[7]]
+    return rows
+
+
+class ControlledLook:
+    """Stand in for both process queries of one look, with one movement or fault.
+
+    It reads the real machine once, from fixed columns only, so no command or
+    environment value can break a row and no movement of the machine itself
+    reaches the look. Each row it shows has a neutral command text without an
+    owner marker; only the named movement, fault or hidden row changes what a
+    query shows. The look's parser and probes stay real, except that ``answer``
+    replaces the probe of the missing row, and every process that a movement
+    adds is real and alive. These inputs can refuse a start or a release; they
+    are never release evidence.
+    """
+
+    def __init__(self, processes, movement=None, *, answer="lives", fault=None, hidden=()):
+        assert movement in (None, *MOVEMENT_REASONS)
+        assert answer == "lives" or movement == "missing-from-first-query"
+        self.processes, self.movement, self.answer = processes, movement, answer
+        self.fault = fault or (None, None, None)  # (query, kind, sample)
+        self.hidden = {{"init": 1, "observer": os.getpid()}[name] for name in hidden}
+        self.run_real, self.popen_real = subprocess.run, subprocess.Popen
+        self.rows = fixed_column_rows(self.run_real, ["-axo"])
+        assert {1, os.getpid()} <= self.rows.keys()
+        self.sample = 0
+        self.queries, self.probes, self.moved = [], [], []
+
+    def spawn(self):
+        """Start one real, living process; it is shown with its real parent."""
+        proc = self.popen_real([sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+        self.processes.append(proc)
+        self.moved.append(proc.pid)
+        self.rows.update(fixed_column_rows(self.run_real, ["-p", str(proc.pid), "-o"]))
+        assert self.rows[proc.pid][0] == os.getpid()
+
+    def move(self, query):
+        """Apply what happens just before ``query`` of the current sample."""
+        first, sample = query == "graph", self.sample
+        if self.movement == "reparented-between-queries" and sample == 1:
+            if first:
+                self.spawn()
+            else:
+                self.rows[self.moved[0]][0] = 1  # Its parent ended; init adopted it.
+        elif self.movement == "reparented-between-samples":
+            if not first and sample == 1:
+                self.spawn()  # Born between the two queries of the first sample.
+            elif first and sample == 2:
+                self.rows[self.moved[0]][0] = 1
+        elif self.movement == "born-between-queries" and not first:
+            self.spawn()
+        elif self.movement == "missing-from-first-query" and first and sample == 1:
+            self.spawn()
+
+    def line(self, query, pid):
+        ppid, started, state = self.rows[pid]
+        return f"{pid} {ppid}" if query == "graph" else f"{pid} {ppid} {started} {state} fixture-census-row"
+
+    def run(self, args, *a, **kw):
+        if args == GRAPH_QUERY:
+            query = "graph"
+            self.sample += 1
+        elif args == IDENTITY_QUERY:
+            query = "identities"
+        else:
+            return self.run_real(args, *a, **kw)
+        self.queries.append((query, self.sample))
+        self.move(query)
+        missing = self.moved[0] if query == "graph" and self.movement == "missing-from-first-query" else None
+        lines = [self.line(query, pid) for pid in self.rows if pid not in self.hidden and pid != missing]
+        fault_query, kind, fault_sample = self.fault
+        kind = kind if (fault_query, fault_sample) == (query, self.sample) else None
+        if kind == "start":
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", "ps")
+        if kind == "error":
+            raise subprocess.CalledProcessError(1, args, "", "ps: fixture failure")
+        if kind == "timeout":
+            raise subprocess.TimeoutExpired(args, kw.get("timeout"))
+        unused = max(self.rows) + 1
+        if kind == "malformed":
+            lines.append(f"{unused} 1 extra" if query == "graph" else f"{unused} 1 Fri")
+        if kind == "unreadable":
+            lines.append(f"{unused} one" if query == "graph"
+                         else f"{unused} 1 Fri Dec 99 99:99:99 2026 S fixture-census-row")
+        if kind == "duplicate":
+            lines.append(self.line(query, 1))
+        return subprocess.CompletedProcess(args, 0, "".join(line + "\n" for line in lines), "")
+
+    @contextmanager
+    def active(self):
+        """Serve this look's queries and probes while one observation runs."""
+        kill = os.kill
+
+        def probe(pid, signum):
+            if signum == 0:
+                self.probes.append(pid)
+                if self.answer != "lives" and self.moved and pid == self.moved[0]:
+                    raise PROBE_ERRORS[self.answer]()
+            return kill(pid, signum)
+
+        with patch.object(subprocess, "run", new=self.run), patch.object(os, "kill", new=probe):
+            yield self
+
+
+def stop_fixture_processes(processes):
+    """Kill and reap every real process that controlled looks started."""
+    for proc in processes:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("movement,answer", WORKED_LOOKS)
+def test_look_that_worked_while_processes_moved_keeps_dev_reason(movement, answer):
+    """CASES (c): a look that works but sees processes move stays incomplete,
+    with dev's reason, empty results and dev's stop point; it only adds that it
+    worked. Each process the movement names is real and still alive."""
+    processes = []
+    try:
+        look = ControlledLook(processes, movement, answer=answer)
+        with look.active():
+            observation = common.observe_executor_processes(uuid.uuid4().hex)
+        alive = [proc.poll() for proc in processes]
+    finally:
+        stop_fixture_processes(processes)
+    assert observation == (False, {}, {}, MOVEMENT_REASONS[movement], True), observation
+    samples = {"reparented-between-queries": 1, "reparented-between-samples": 2}.get(movement, 5)
+    assert look.queries == [(query, sample) for sample in range(1, samples + 1)
+                            for query in ("graph", "identities")]
+    assert len(look.moved) == (5 if movement == "born-between-queries" else 1)
+    assert look.probes == {"reparented-between-queries": [],
+                           "missing-from-first-query": look.moved * 5}.get(movement, look.moved)
+    assert alive == [None] * len(look.moved)
