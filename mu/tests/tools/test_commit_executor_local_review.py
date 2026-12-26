@@ -133,6 +133,220 @@ SERVICE_CLEAR_NEXT_DIFF = {'author': {'__typename': 'Bot', 'login': 'chatgpt-cod
  'databaseId': 6132765003}
 SERVICE_CLEAR_NEXT_DIFF_BODY_SHA256 = "4c58eb3e6877fe3830c8187f8c94e61ea9e561a553ac6d729bd3ca6ff371c494"
 
+# STATUS COMMENT: the connector's present status comment in both layouts. The
+# composer rebuilds eight complete texts the bot wrote on PR1345 (heading
+# layout, 2026-10-21) and PR1357 (details layout, 2026-12-24/25), saved from
+# GitHub's comment edit history; each pin is the SHA256 of the saved text.
+PRESENT_ABOUT = SERVICE_ACTIVITY_RUNNING[SERVICE_ACTIVITY_RUNNING.index("<details> <summary>ℹ️ About"):]
+
+
+def present_status_comment(layout, status, commit_sha, stamp, trigger, findings=None):
+    running = status == "running"
+    state = {"code_review": {"commit_sha": commit_sha, "has_any_findings": None if running else findings,
+                             "has_unresolved_findings": None if running else findings, "status": status},
+             "security_review": {"commit_sha": None, "has_any_findings": None,
+                                 "has_unresolved_findings": None, "status": None}}
+    word, sign = ("Running", "🔄") if running else ("Completed", "✅")
+    cell = (f"{sign} **{word}**" + (" since" if running else "")
+            + f' <relative-time datetime="{stamp}">{stamp}</relative-time>')
+    heading = ("## Codex Review Summary" if layout == "heading"
+               else f"<details>\n<summary><strong>Codex Review Summary</strong>: {sign} {word}</summary>")
+    body = ("<!-- codex-pull-request-review-summary -->\n"
+            "<!-- codex-review-state:v1 " + json.dumps(state, separators=(",", ":")) + " -->\n\n"
+            + heading + "\n\n"
+            "This comment shows the latest Codex review activity on this pull request.\n\n"
+            "| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n"
+            f"| 📝 **Code Review** | {cell} | `{commit_sha[:7]}` | {trigger} |\n\n\n\n" + PRESENT_ABOUT)
+    return body + ("\n\n</details>" if layout == "details" else "")
+
+
+# name: (layout, status, commit, stamp, trigger, has_any_findings, saved SHA256)
+PRESENT_STATUS_CASES = {
+    "heading-running-opened": (
+        "heading", "running", "3efaeb8a4caf6a74f3a19286ce7c42b003fc0bd7",
+        "2026-10-21T07:59:27.887141Z", "PR opened", None,
+        "4555c529247c48a69a4f6d54cede2de7764eb8953bf95f49909370c152a299cd"),
+    "heading-completed-opened": (
+        "heading", "completed", "3efaeb8a4caf6a74f3a19286ce7c42b003fc0bd7",
+        "2026-10-21T08:07:58.824754Z", "PR opened", True,
+        "724a5d131e9963f4dad961e1fc4b2156afc2bcb017996dbe9db0d4d12835d33c"),
+    "heading-running-manual": (
+        "heading", "running", "20496595bbdfda3aa57271b240c6f0b1e5b76f4b",
+        "2026-10-21T08:59:19.661940Z", "Manual request", None,
+        "74bd74d0a7a910dd258170cf696d1d8a50954f540bde3e9448a724ac0687d43e"),
+    "heading-completed-manual": (
+        "heading", "completed", "20496595bbdfda3aa57271b240c6f0b1e5b76f4b",
+        "2026-10-21T09:02:15.791259Z", "Manual request", False,
+        "c04405bd12b6dba6eb1ec13bd26ce62f11b61d79084bc6575aba385842811481"),
+    "details-running-opened": (
+        "details", "running", "96ff1c90f092ffea04b0c0c24f3841dcd75917cc",
+        "2026-12-24T23:55:08.959556Z", "PR opened", None,
+        "c468936c850d5ab96d82b00fc3ff7e3149b9e28b4f4cad8784f31ba144744016"),
+    "details-completed-opened": (
+        "details", "completed", "96ff1c90f092ffea04b0c0c24f3841dcd75917cc",
+        "2026-12-24T23:58:35.108490Z", "PR opened", True,
+        "e1ce22eb78e9758a1fc7de502f2a1ade8ccf5f171a96d0167ea05a449a567611"),
+    "details-running-manual": (
+        "details", "running", "d6e7dc39bc896de61eeec20accc121743a93b8e6",
+        "2026-12-25T01:14:07.651990Z", "Manual request", None,
+        "870944739c4260c98341fde4dce63b071c35c54df1d876202e0038b5ff8acec2"),
+    "details-completed-manual": (
+        "details", "completed", "d6e7dc39bc896de61eeec20accc121743a93b8e6",
+        "2026-12-25T01:17:53.286743Z", "Manual request", False,
+        "4313392ff4235251e60b44b9d4dd19cc5416146ce43f76b2ddeb47c5eed04fa4"),
+}
+
+
+def present_case_text(name):
+    *args, findings, _ = PRESENT_STATUS_CASES[name]
+    return present_status_comment(*args, findings=findings)
+
+
+CONNECTOR_BOT = {"login": "chatgpt-codex-connector", "__typename": "Bot"}
+
+
+class ConnectorTimeline:
+    """A PR on a fake clock: the connector's status comment, comments and review threads.
+
+    Changes scheduled with ``at`` take effect at their own time; the executor's
+    ``time`` and ``sleep`` read and advance the clock, and each review query
+    returns the PR as it stands then (BOT STATE, REPAIRED THREAD).
+    """
+
+    START = 1_900_000_000
+
+    def __init__(self, head, *, branch, number=673):
+        self.now = float(self.START)
+        self.changes = []
+        self.queries = []
+        self.requests = []
+        self.pr = {
+            "number": number, "url": f"https://github.com/jabramsja/rcx-pi-core/pull/{number}",
+            "state": "OPEN", "headRefOid": head, "headRefName": branch,
+            "baseRefName": "dev", "isDraft": False, "reviewDecision": "",
+            "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+        }
+
+    def elapsed(self):
+        return self.now - self.START
+
+    def stamp(self):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(self.now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds > 0
+        self.now += seconds
+
+    def at(self, seconds, change):
+        self.changes.append((seconds, change))
+
+    def query(self):
+        now = self.now
+        for due in sorted(self.changes, key=lambda item: item[0]):
+            if due[0] <= now - self.START:
+                self.changes.remove(due)
+                self.now = self.START + due[0]  # the change happened at its own time
+                due[1]()
+        self.now = now
+        self.queries.append(self.elapsed())
+        return copy.deepcopy(self.pr)
+
+    def status(self, commit_sha, status, findings=None, *, layout="details", trigger="Manual request"):
+        """Write, or edit in place, the connector's one status comment."""
+        body = present_status_comment(layout, status, commit_sha, self.stamp(), trigger, findings=findings)
+        for node in self.pr["comments"]["nodes"]:
+            if node["databaseId"] == 7001:
+                node["body"] = body
+                return
+        self.pr["comments"]["nodes"].append(
+            {"databaseId": 7001, "author": dict(CONNECTOR_BOT), "body": body, "createdAt": self.stamp()})
+
+    def comment(self, body, *, author=CONNECTOR_BOT):
+        self.pr["comments"]["nodes"].append({
+            "databaseId": 8000 + len(self.pr["comments"]["nodes"]), "author": dict(author),
+            "body": body, "createdAt": self.stamp()})
+
+    def thread(self, thread_id, body, *, commit_sha, resolved=False, outdated=False):
+        self.pr["reviewThreads"]["nodes"].append({
+            "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [{
+                "id": thread_id + "-comment", "author": dict(CONNECTOR_BOT), "body": body,
+                "path": "mu/foo.py", "line": 3, "createdAt": self.stamp(),
+                "originalCommit": {"oid": commit_sha}}]}})
+
+    def request(self):
+        self.requests.append(self.elapsed())
+        database_id = 9000 + len(self.requests)
+        self.pr["comments"]["nodes"].append({
+            "databaseId": database_id, "author": {"login": "founder", "__typename": "User"},
+            "body": "@codex review", "createdAt": self.stamp()})
+        return database_id
+
+    def github(self, cmd):
+        """The review query, the review request and its reactions; None for other commands."""
+        def completed(stdout=""):
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            return completed(json.dumps({"data": {"repository": {"pullRequest": self.query()}}}))
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            assert cmd[3:] == [str(self.pr["number"]), "--body", "@codex review"]
+            return completed(f"{self.pr['url']}#issuecomment-{self.request()}\n")
+        if cmd[:2] == ["gh", "api"] and cmd[2].endswith("/reactions"):
+            return completed("[]")
+        return None
+
+
+class LogTrigger(list):
+    """An executor log that makes one change happen when a line holding ``marker`` is logged.
+
+    The executor logs such a line just before its next query, so the change
+    falls after the previous query and before that one, at the same moment of
+    the clock: a place that a change scheduled by time cannot take.
+    """
+
+    def __init__(self, marker, change):
+        super().__init__()
+        self.marker, self.change = marker, change
+
+    def append(self, line):
+        super().append(line)
+        if self.change is not None and self.marker in line:
+            change, self.change = self.change, None
+            change()
+
+
+def review_query_faults(monkeypatch, executor, timeline, run_command, faults):
+    """Make review queries of ``executor`` fail, in order, on ``timeline``'s clock.
+
+    Each ``(from_seconds, kind)`` of ``faults`` hits the first review query
+    made from ``from_seconds`` on that no earlier fault hit: ``"error"`` fails
+    at once, as ``gh`` does on an HTTP 502; ``"timeout"`` waits out the
+    timeout the executor gives that query and fails with TimeoutExpired, as
+    ``gh`` does when GitHub does not answer. ``run_command`` is the harness's
+    stand-in for the executor's commands. Returns (time, kind, timeout) for
+    each hit.
+    """
+    pending, hits = list(faults), []
+
+    def run(cmd, cwd=None, timeout=None, check=True, env=None):
+        if cmd[:3] == ["gh", "api", "graphql"] and pending and timeline.elapsed() >= pending[0][0]:
+            kind = pending.pop(0)[1]
+            hits.append((timeline.elapsed(), kind, timeout))
+            if kind == "timeout":
+                timeline.sleep(timeout)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 502")
+        return run_command(cmd, cwd=cwd, timeout=timeout, check=check, env=env)
+
+    monkeypatch.setattr(executor, "_run", run)
+    return hits
+
 
 # Complete PR1332 formal body and unresolved P1, saved 2026-10-07T23:50:09Z.
 SAVED_REVIEW_HEAD = 'bb837df21e053ce5ad577e36550cb1126dc97055'
@@ -1138,6 +1352,148 @@ def test_recorded_activity_survives_each_real_quota_gate(carrier, phase, body):
     assert merges == [["gh", "pr", "merge", "1331", "--repo", "fixture/repo", "--merge",
                        "--delete-branch", "--match-head-commit", carrier.head]]
     assert not any(a[0] == "bash" or "--admin" in a for a in carrier.commands)
+
+
+@pytest.mark.parametrize("name", sorted(PRESENT_STATUS_CASES))
+def test_present_status_comment_layouts_are_read(name):
+    _, status, commit_sha, _, _, findings, digest = PRESENT_STATUS_CASES[name]
+    body = present_case_text(name)
+    assert hashlib.sha256(body.encode()).hexdigest() == digest
+    assert commit._connector_review_state(body) == {  # ANTICHEAT_OK: STATUS COMMENT reader on the saved bot texts
+        "commit_sha": commit_sha, "status": status,
+        "has_any_findings": findings, "has_unresolved_findings": findings}
+    assert commit._is_connector_activity_control_comment(body)  # ANTICHEAT_OK: shared strict control reader
+
+
+PRESENT_DEFECT = "Retained defect in earlier.py. " * 30
+
+
+def _present_mutation(name, mutation):
+    layout, _, commit_sha, _, trigger, _, _ = PRESENT_STATUS_CASES[name]
+    body = present_case_text(name)
+    first, rest = body.split("\n", 1)
+    marker = rest.split("\n", 1)[0]
+    if mutation == "before":
+        return PRESENT_DEFECT + "\n" + body
+    if mutation == "between-markers":
+        return first + "\n" + PRESENT_DEFECT + "\n" + rest
+    if mutation == "quoted":
+        return "> " + body.replace("\n", "\n> ")
+    if mutation == "table-cell":
+        return body.replace(" |\n\n\n\n", " | " + PRESENT_DEFECT + " |\n\n\n\n", 1)
+    if mutation == "table-row":
+        return body.replace(" |\n\n\n\n", " |\n| " + PRESENT_DEFECT + " |\n\n\n\n", 1)
+    if mutation == "trigger-text":
+        return body.replace(f"| {trigger} |", f"| {trigger}: {PRESENT_DEFECT} |", 1)
+    if mutation == "unknown-trigger":
+        return body.replace(f"| {trigger} |", "| Scheduled |", 1)
+    if mutation == "about-text":
+        return body.replace("with no findings.", "with no findings. " + PRESENT_DEFECT, 1)
+    if mutation == "after":
+        return body + "\n" + PRESENT_DEFECT
+    if mutation == "closing-tag":
+        return body[:-len("\n\n</details>")] if layout == "details" else body + "\n\n</details>"
+    if mutation == "heading-text":
+        if layout == "heading":
+            return body.replace("## Codex Review Summary", "## Codex Review Summary: ✅ Completed", 1)
+        swapped = ("✅ Completed</summary>" if "🔄 Running</summary>" in body else "🔄 Running</summary>")
+        return re.sub(r"(?:🔄 Running|✅ Completed)</summary>", swapped, body, count=1)
+    if mutation == "second-marker":
+        return body + "\n" + marker
+    if mutation == "bad-json":
+        return body.replace(',"status":', ',"status"', 1)
+    if mutation == "duplicate-key":
+        return body.replace('{"code_review":{', '{"code_review":{"status":"completed",', 1)
+    if mutation == "extra-key":
+        return body.replace('{"code_review":{', '{"code_review":{"finding":"hidden",', 1)
+    assert mutation == "short-commit"
+    return body.replace(f'"commit_sha":"{commit_sha}"', f'"commit_sha":"{commit_sha[:12]}"', 1)
+
+
+PRESENT_MUTATIONS = [
+    "before", "between-markers", "quoted", "table-cell", "table-row", "trigger-text", "unknown-trigger",
+    "about-text", "after", "closing-tag", "heading-text", "second-marker", "bad-json", "duplicate-key",
+    "extra-key", "short-commit",
+]
+
+
+@pytest.mark.parametrize("mutation", PRESENT_MUTATIONS)
+@pytest.mark.parametrize("name", sorted(PRESENT_STATUS_CASES))
+def test_present_status_comment_with_changed_text_is_unknown(name, mutation):
+    body = _present_mutation(name, mutation)
+    assert body != present_case_text(name)
+    assert commit._connector_review_state(body) is None  # ANTICHEAT_OK: STATUS COMMENT reader rejects changed text
+    assert not commit._is_connector_activity_control_comment(body)  # ANTICHEAT_OK: no control content either
+
+
+@pytest.mark.parametrize("name", sorted(PRESENT_STATUS_CASES))
+@pytest.mark.parametrize("phase", ["initial", "review", "ci"])
+def test_present_status_comment_survives_each_real_quota_gate(carrier, phase, name):
+    comment = {"databaseId": 6047467226, "author": {"login": BOT, "__typename": "Bot"},
+               "body": present_case_text(name), "createdAt": "2026-10-04T13:08:20Z"}
+    before = carrier.continuation.read_bytes()
+
+    def arrive():
+        carrier.pr["comments"]["nodes"].append(copy.deepcopy(comment))
+
+    if phase == "initial":
+        arrive()
+    else:
+        setattr(carrier, "after_review" if phase == "review" else "after_ci", arrive)
+    outcome = carrier.execute()
+
+    # After a usage-limit notice the status comment is metadata as on dev:
+    # never a finding and never an answer about the head.
+    assert outcome["status"] == "success", outcome
+    assert carrier.pr["comments"]["nodes"][-1] == comment
+    _assert_preserved_authority(carrier, {carrier.continuation: before})
+    assert len(carrier.reviews) == len(carrier.landed) == 1
+    assert carrier.receipts()[0]["quota_comment"]["body"] == QUOTA
+    assert carrier.receipts()[0]["status"] == "APPROVED"
+
+
+@pytest.mark.parametrize("mutation", ["before", "table-cell", "after"])
+@pytest.mark.parametrize("name", sorted(PRESENT_STATUS_CASES))
+def test_present_status_comment_with_added_text_remains_a_full_finding(carrier, name, mutation):
+    body = _present_mutation(name, mutation)
+    finding = {"databaseId": 3, "author": {"login": BOT, "__typename": "Bot"},
+               "body": body, "createdAt": "2026-10-04T13:08:20Z"}
+    carrier.pr["comments"]["nodes"].append(copy.deepcopy(finding))
+    prior = _prior_review_bytes(carrier)
+
+    outcome = carrier.execute()
+
+    carrier.assert_stopped(outcome, reviews=0)
+    assert all(p.read_bytes() == value for p, value in prior.items())
+    assert outcome["bot_findings"] == [{"author": BOT, "body": body, "path": "", "line": None}]
+    assert not carrier.receipts()
+
+
+@pytest.mark.parametrize("layout", ["heading", "details"])
+@pytest.mark.parametrize("trigger", ["PR opened", "Manual request"])
+def test_present_status_comment_after_request_starts_no_repair_round(carrier, layout, trigger):
+    # No usage-limit notice: the bot's status comment, created after the
+    # recorded request, says it reviewed this head and found nothing.
+    body = present_status_comment(layout, "completed", carrier.head, "2026-10-04T13:08:18.000001Z",
+                                  trigger, findings=False)
+    carrier.pr["comments"]["nodes"][-1].update(body=body, createdAt="2026-10-04T13:08:19Z")
+    assert commit._current_head_connector_issue_comment_outcome(  # ANTICHEAT_OK: dev's comment outcome sees no finding
+        carrier.pr, carrier.head) is None
+    # The same comment with added text is a finding after the request.
+    unknown = copy.deepcopy(carrier.pr)
+    unknown["comments"]["nodes"][-1]["body"] = body + "\n" + PRESENT_DEFECT
+    assert commit._current_head_connector_issue_comment_outcome(  # ANTICHEAT_OK: the request window admits this comment
+        unknown, carrier.head)["kind"] == "other"
+
+    outcome = carrier.execute()
+
+    assert outcome["status"] == "success", outcome
+    # Neither a repair round nor a local review ran, and nothing was asked.
+    assert not carrier.reviews and not carrier.receipts()
+    assert not any(a[:3] == ["gh", "pr", "comment"] for a in carrier.commands)
+    assert any(a[0] == "bash" and a[-1] == "--sweep" for a in carrier.commands)
+    assert json.loads(carrier.continuation.read_text())["bot_review_answer"] == {
+        "commit": carrier.head, "has_any_findings": False}
 
 
 def _prior_review_bytes(carrier):

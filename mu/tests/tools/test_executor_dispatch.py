@@ -29,7 +29,8 @@ from mu.tests.tools.test_phase_b_executor import (
 )
 from mu.tests.tools.test_worktree_lifecycle import native_base, native_lane
 from mu.tests.tools.test_commit_executor_local_review import (
-    carrier, carrier_repository, local_terminal_attempt,
+    carrier, carrier_repository, local_terminal_attempt, present_status_comment, SERVICE_CLEAR,
+    ConnectorTimeline, CONNECTOR_BOT, LogTrigger, review_query_faults,
 )
 
 
@@ -1379,8 +1380,51 @@ class TestDispatcherConfig:
         assert config["bridge_turn_timeouts"]["phase_a"] == 600
         assert config["timeouts"]["phase_a_executor"] == 3600
         assert config["timeouts"]["phase_b_executor"] == 18000
-        assert config["timeouts"]["commit_executor"] == 3600
+        assert config["timeouts"]["commit_executor"] == 28800
         assert config["timeouts"]["pre_push_fast"] >= 1800
+
+    def test_commit_executor_outer_limit_fallback_matches_committed_limit(self):
+        """OUTER LIMIT: the fallback settings and the executor use the committed limit."""
+        committed = json.loads(
+            (REPO_ROOT / "mu" / "tools" / "executors" / "executor_config.json").read_text()
+        )["timeouts"]["commit_executor"]
+        assert committed == 28800
+        assert common_mod.DEFAULT_EXECUTOR_CONFIG["timeouts"]["commit_executor"] == committed
+        assert commit_mod.COMMIT_EXECUTOR_OUTER_BUDGET_S == committed
+
+    def test_commit_executor_outer_limit_covers_long_landings(self):
+        """OUTER LIMIT: the committed limit is above the sums a landing can need.
+
+        First: the committed single-step limits of a landing without a repair
+        round whose gate and CI each run once more (two supervisor reviews,
+        two pre-push runs, two CI waits, two CI checks). Second: the usual
+        duration with both repair rounds and every repeat, from named minutes.
+        """
+        timeouts = json.loads(
+            (REPO_ROOT / "mu" / "tools" / "executors" / "executor_config.json").read_text()
+        )["timeouts"]
+        limit = timeouts["commit_executor"]
+        ci_wait = max(timeouts["commit_ci_watch"], timeouts["commit_ci_poll"])
+        no_repair_steps = (
+            2 * timeouts["pre_commit_supervisor"]
+            + 2 * timeouts["pre_push_fast"]
+            + 2 * ci_wait
+            + 2 * timeouts["commit_ci_verify"]
+        )
+        assert limit > no_repair_steps
+        landing_min, repair_round_min, gate_repeat_min, ci_repeat_min, bot_wait_min = 88, 60, 28, 24, 15
+        repair_rounds = commit_mod.BOT_REMEDIATION_MAX_ROUNDS
+        commits = 1 + repair_rounds  # the wave's commit and one per repair round
+        looks = 1 + repair_rounds  # the first look and one after each repair round
+        usual_min = (
+            landing_min
+            + repair_rounds * repair_round_min
+            + commits * (gate_repeat_min + ci_repeat_min)
+            + looks * bot_wait_min
+        )
+        assert usual_min == 409
+        assert commit_mod.BOT_STATE_WAIT_SECONDS == bot_wait_min * 60
+        assert limit > usual_min * 60
 
     def test_bridge_reviewer_override_does_not_retarget_implementers(self, monkeypatch):
         # De-brittled: the baseline implementer comes from the LIVE committed config (with
@@ -8188,6 +8232,193 @@ class TestIntegrationScenarios:
         assert "git_commit" in steps
 
 
+# ── BOT STATE: a PR on a fake clock ─────────────────────────────────────
+# ConnectorTimeline (beside the saved bot texts in
+# test_commit_executor_local_review) changes the connector's present status
+# comment, other comments and review threads at scheduled times. The
+# executor's time and sleep read and advance its clock; each review query
+# returns the PR as it stands then.
+BOT_STATE_HEAD = "a" * 40
+BOT_STATE_OLD = "b" * 40
+BOT_STATE_REPAIRED = "c" * 40
+BOT_STATE_MOVED = "e" * 40
+BOT_STATE_BOT = CONNECTOR_BOT
+BOT_STATE_BRANCH = "jabramsja/test-wave-id"
+BOT_STATE_STEPS = ["validate_inputs", "ensure_feature_branch", "git_commit", "hold_check",
+                   "run_pre_push_script", "git_push", "ensure_pr", "wait_ci"]
+
+
+class _ConnectorTimeline(ConnectorTimeline):
+    def __init__(self, head=BOT_STATE_HEAD):
+        super().__init__(head, branch=BOT_STATE_BRANCH)
+
+
+def _bot_state_continuation(path, head):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "version": commit_mod.COMMIT_CONTINUATION_VERSION,
+        "status": commit_mod.CONTINUATION_ACTIVE_STATUS,
+        "handoff_sha": "handoff-sha", "target_branch": BOT_STATE_BRANCH,
+        "commit_sha": head, "receipt_decision": "COMMIT_GO",
+        "steps_completed": list(BOT_STATE_STEPS), "pr_number": "673", "updated_at_unix": 0,
+    }), encoding="utf-8")
+
+
+class _BotStateLanding:
+    """Step 15 of the real post-commit pipeline on a _ConnectorTimeline.
+
+    The CI waits, ownership records and landed closeout belong to other
+    steps; the repair round is recorded (it has its own harness below).
+    """
+
+    def __init__(self, tmp_path, monkeypatch, timeline, *, continuation=True):
+        self.timeline = timeline
+        self.head = timeline.pr["headRefOid"]
+        self.repo = tmp_path / "repo"
+        self.continuation = self.repo / ".agent_bus" / "executors" / "commit_executor_test-wave-id.json"
+        self.continuation.parent.mkdir(parents=True)
+        if continuation:
+            _bot_state_continuation(self.continuation, self.head)
+        self.merge_script = self.repo / "mu" / "tools" / "hooks" / "merge_pr.sh"
+        self.merge_script.parent.mkdir(parents=True)
+        self.merge_script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        self.merged, self.remediation, self.log = [], [], []
+        monkeypatch.setattr(commit_mod, "_run", self.run_command)
+        monkeypatch.setattr(commit_mod, "time", SimpleNamespace(
+            time=timeline.time, monotonic=timeline.time, sleep=timeline.sleep))
+        monkeypatch.setattr(commit_mod, "record_commit_pr_lifecycle", lambda *a, **k: None)
+        monkeypatch.setattr(commit_mod, "_wait_for_pr_ci", lambda *a, **k: None)
+        monkeypatch.setattr(commit_mod, "_complete_post_merge_pipeline",
+                            lambda **kw: {**kw["result"], "status": "success", "landed": True})
+        monkeypatch.setattr(commit_mod, "_attempt_bot_finding_remediation", self.remediate)
+
+    def run_command(self, cmd, cwd=None, timeout=None, check=True, env=None):
+        answer = self.timeline.github(cmd)
+        if answer is not None:
+            return answer
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=self.head + "\n", stderr="")
+        if cmd == ["git", "remote", "get-url", "origin"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://github.com/jabramsja/rcx-pi-core.git\n", stderr="")
+        if cmd == ["bash", str(self.merge_script), "673", "--sweep"]:
+            self.merged.append(self.timeline.elapsed())
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def remediate(self, findings, **kwargs):
+        self.remediation.append((copy.deepcopy(findings), kwargs))
+        return {"status": "bot_findings_pending", "step": "ensure_review_clear_and_merge",
+                "bot_findings": findings, "repair_round_entered": True}
+
+    def run(self):
+        result = {"steps_completed": list(BOT_STATE_STEPS), "handoff_sha": "handoff-sha",
+                  "commit_sha": self.head, "receipt_decision": "COMMIT_GO", "pr_number": "673"}
+        return commit_mod._run_post_commit_pipeline(  # ANTICHEAT_OK: real Step 15 look on a scripted PR
+            handoff=_make_new_handoff(), repo_root=self.repo, result=result,
+            target_branch=BOT_STATE_BRANCH, base_branch="dev",
+            continuation_path=self.continuation, log=self.log.append)
+
+    def note(self):
+        return json.loads(self.continuation.read_text()).get(commit_mod.BOT_REVIEW_ANSWER_KEY)
+
+
+class _BotStateRepairRound:
+    """The real repair round on a _ConnectorTimeline.
+
+    Each round's agent either edits the finding's file or changes nothing
+    (``edits``); the repair commit becomes ``pushed`` and its push moves the
+    PR head (``on_push`` models what GitHub does with the threads then). The
+    gates and the CI wait pass; they have their own regressions.
+    """
+
+    def __init__(self, tmp_path, monkeypatch, timeline, *, pushed, edits, on_push=None):
+        self.timeline = timeline
+        self.local_head = timeline.pr["headRefOid"]
+        self.first_head = self.local_head
+        self.pushed_head = pushed
+        self.edits = list(edits)
+        self.on_push = on_push
+        self.changed = False
+        self.prompts, self.log = [], []
+        self.ledger = commit_mod._new_repair_ledger()  # ANTICHEAT_OK: the run's ledger, as Step 15 keeps it
+        self.repo = tmp_path / "repo"
+        config = self.repo / "mu" / "tools" / "executors" / "executor_config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"role_agents": {"implementer": "codex", "reviewer": "codex"},
+                                      "backends": {"bot_remediation": "codex"}}) + "\n", encoding="utf-8")
+        bridge_config = self.repo / "bridge_config.json"
+        bridge_config.write_text("{}", encoding="utf-8")
+        self.continuation = self.repo / ".agent_bus" / "executors" / "commit_executor_test-wave-id.json"
+        _bot_state_continuation(self.continuation, self.local_head)
+        adapter = SimpleNamespace(name="bot_remediation", cmd=["true"], prompt_via_stdin=False,
+                                  env={}, mode="adapter")
+        monkeypatch.setattr(commit_mod, "_bridge_adapters", SimpleNamespace(
+            BridgeAdapterError=RuntimeError, load_bridge_config=lambda _path: {},
+            get_adapter=lambda _config, _name: adapter, AdapterSpec=lambda **kw: SimpleNamespace(**kw),
+            run_adapter=self.run_adapter))
+        monkeypatch.setattr(commit_mod, "bridge_config_path", lambda *a, **k: bridge_config)
+        monkeypatch.setattr(commit_mod, "_run", self.run_command)
+        monkeypatch.setattr(commit_mod, "time", SimpleNamespace(
+            time=timeline.time, monotonic=timeline.time, sleep=timeline.sleep))
+        monkeypatch.setattr(commit_mod, "ensure_bot_remediation_tracker_followup",
+                            lambda *a, **k: {"updated": False, "errors": []})
+        monkeypatch.setattr(commit_mod, "_run_bot_remediation_staged_test_gate",
+                            lambda *a, **k: {"passed": True})
+        monkeypatch.setattr(commit_mod, "_mint_bot_remediation_receipt",
+                            lambda **k: self.repo / "bot_receipt.json")
+        monkeypatch.setattr(commit_mod, "_run_bot_remediation_pre_push_guard",
+                            lambda *a, **k: {"passed": True})
+        monkeypatch.setattr(commit_mod, "_wait_for_pr_ci", lambda *a, **k: None)
+
+    def run_adapter(self, spec, *, prompt_text, **kwargs):
+        self.prompts.append(prompt_text)
+        self.changed = self.edits.pop(0)
+
+    def run_command(self, cmd, cwd=None, timeout=None, check=True, env=None):
+        answer = self.timeline.github(cmd)
+        if answer is not None:
+            return answer
+
+        def completed(stdout=""):
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd == ["git", "status", "--porcelain"]:
+            return completed(" M mu/foo.py\n" if self.changed else "")
+        if cmd == ["git", "add", "--", "mu/foo.py"]:
+            return completed()
+        if cmd[:3] == ["git", "commit", "-m"]:
+            self.local_head = self.pushed_head
+            return completed()
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return completed(self.local_head + "\n")
+        if cmd == ["git", "push", "--no-verify", "origin", BOT_STATE_BRANCH]:
+            self.timeline.pr["headRefOid"] = self.local_head
+            if self.on_push is not None:
+                self.on_push()
+            return completed()
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def findings(self):
+        """The first look's findings, by the real extraction."""
+        extracted = commit_mod._extract_review_findings(  # ANTICHEAT_OK: real findings handed to the round
+            copy.deepcopy(self.timeline.pr), self.first_head,
+            result={"steps_completed": list(BOT_STATE_STEPS)}, pr_number="673")
+        assert extracted["outcome"] == "bot_findings", extracted
+        return extracted["bot_findings"]
+
+    def run(self, findings):
+        self.result = {"steps_completed": list(BOT_STATE_STEPS), "handoff_sha": "handoff-sha",
+                       "commit_sha": self.local_head, "receipt_decision": "COMMIT_GO", "pr_number": "673"}
+        return commit_mod._attempt_bot_finding_remediation(  # ANTICHEAT_OK: real repair round on a scripted PR
+            findings, repo_root=self.repo, repo_owner="jabramsja", repo_name="rcx-pi-core",
+            pr_number="673", target_branch=BOT_STATE_BRANCH, base_branch="dev",
+            head_sha=self.first_head, wave_id="test-wave-id", continuation_path=self.continuation,
+            result=self.result, log=self.log.append, repair_ledger=self.ledger)
+
+    def note(self):
+        return json.loads(self.continuation.read_text()).get(commit_mod.BOT_REVIEW_ANSWER_KEY)
+
+
 class TestCommitContinuationAndBotFreshness:
     """Regression coverage for bounded post-commit continuation and bot freshness."""
 
@@ -9048,6 +9279,1022 @@ class TestCommitContinuationAndBotFreshness:
                 acknowledged_wait_seconds=1,
                 poll_interval=0,
             )
+
+    # ── BOT STATE: the connector's status record decides the look ───────
+
+    def test_bot_state_completed_record_without_findings_merges_without_asking(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "completed", findings=False)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert timeline.requests == [] and landing.remediation == []
+        # Findings are read from a query made 30 s after the completed record.
+        assert timeline.queries[:2] == [0.0, 30.0]
+        assert landing.merged == [30.0]
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": False}
+
+    def test_bot_state_completed_record_with_open_thread_starts_a_repair_round(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_found", "**P1** the head's defect", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome.get("repair_round_entered"), outcome
+        [(findings, kwargs)] = landing.remediation
+        assert [finding["thread_id"] for finding in findings] == ["PRRT_found"]
+        assert kwargs["head_sha"] == BOT_STATE_HEAD
+        assert kwargs["repair_ledger"] == {"threads": {}, "pushed": set(), "answer": None}
+        assert timeline.requests == [] and landing.merged == []
+
+    def test_bot_state_running_record_is_waited_for_past_dev_wait(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "running")
+        timeline.at(240, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=False))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "success", outcome
+        # Nothing is asked while the head's review runs; its answer came long
+        # after dev's longest wait would have ended.
+        assert timeline.requests == []
+        assert 240 > commit_mod.BOT_REVIEW_ACK_WAIT_SECONDS
+        assert landing.merged == [270.0]
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": False}
+
+    @pytest.mark.parametrize("record", ["older-commit", "head-running"])
+    def test_bot_state_no_answer_within_fifteen_minutes_goes_on_as_dev_after_its_wait(
+        self, tmp_path, monkeypatch, record,
+    ):
+        timeline = _ConnectorTimeline()
+        if record == "older-commit":
+            timeline.status(BOT_STATE_OLD, "completed", findings=False)
+        else:
+            # The head's review already runs when the look starts, and it
+            # never completes; no earlier start noted an answer.
+            timeline.status(BOT_STATE_HEAD, "running")
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+        assert landing.note() is None
+
+        outcome = landing.run()
+
+        # A record naming another commit: asked as on dev. A running review of
+        # the head: nothing asked. Then the full wait, and dev's course after it.
+        assert timeline.requests == ([0.0] if record == "older-commit" else [])
+        assert any("without a new request" in line for line in landing.log) == (record == "head-running")
+        assert commit_mod.BOT_STATE_WAIT_SECONDS == 900
+        assert any("bot review timed out" in line for line in landing.log)
+        assert outcome["status"] == "success", outcome
+        assert landing.merged == [900.0]
+        assert landing.note() is None
+
+    @pytest.mark.parametrize("beside,expected", [
+        ("alone", ["PRRT_late"]),
+        ("older-open-thread", ["PRRT_old", "PRRT_late"]),
+        ("closed-thread-of-the-head", ["PRRT_late"]),
+    ], ids=["alone", "older-open-thread", "closed-thread-of-the-head"])
+    def test_bot_state_findings_are_read_from_the_query_thirty_seconds_later(
+        self, tmp_path, monkeypatch, beside, expected,
+    ):
+        timeline = _ConnectorTimeline()
+        if beside == "older-open-thread":
+            timeline.thread("PRRT_old", "**P1** older defect", commit_sha=BOT_STATE_OLD)
+        elif beside == "closed-thread-of-the-head":
+            timeline.thread("PRRT_closed", "**P2** closed by a person", commit_sha=BOT_STATE_HEAD, resolved=True)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        # The finding's thread shows only after the completed record.
+        timeline.at(20, lambda: timeline.thread("PRRT_late", "**P1** late thread", commit_sha=BOT_STATE_HEAD))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome.get("repair_round_entered"), outcome
+        [(findings, _)] = landing.remediation
+        # The late finding reaches the round, and an older open one as on dev;
+        # a closed thread is no finding.
+        assert [finding["thread_id"] for finding in findings] == expected
+        assert timeline.queries[:2] == [0.0, 30.0]
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+        assert timeline.requests == [] and landing.merged == []
+
+    @pytest.mark.parametrize("shown", ["nothing", "older-commit-thread"])
+    def test_bot_state_findings_github_does_not_show_stop_the_landing(self, tmp_path, monkeypatch, shown):
+        timeline = _ConnectorTimeline()
+        if shown == "older-commit-thread":
+            timeline.thread("PRRT_old", "**P1** older defect", commit_sha=BOT_STATE_OLD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["errors"] == [
+            f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {BOT_STATE_HEAD[:8]} that GitHub "
+            "does not show; nothing it found in this commit can be repaired yet"]
+        assert landing.remediation == [] and landing.merged == [] and timeline.requests == []
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+
+    def test_bot_state_closed_thread_of_the_head_lets_the_landing_go_on(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_closed", "**P1** settled by a person", commit_sha=BOT_STATE_HEAD, resolved=True)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        # The marker also says has_unresolved_findings=true; it decides nothing.
+        assert '"has_unresolved_findings":true' in timeline.pr["comments"]["nodes"][0]["body"]
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "success", outcome
+        assert landing.remediation == [] and landing.merged == [30.0]
+
+    @pytest.mark.parametrize("fault", ["other-author", "two-status-comments", "two-markers", "unreadable-json"])
+    def test_bot_state_without_a_readable_record_keeps_dev_look(self, tmp_path, monkeypatch, fault):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "completed", findings=False)
+        status = timeline.pr["comments"]["nodes"][0]
+        if fault == "other-author":
+            status["author"] = {"login": "founder", "__typename": "User"}
+        elif fault == "two-status-comments":
+            timeline.comment(status["body"])
+        elif fault == "two-markers":
+            status["body"] += "\n" + status["body"].split("\n")[1]
+        else:
+            status["body"] = status["body"].replace(',"status":', ',"status"', 1)
+        assert commit_mod._connector_review_record(timeline.pr) is None  # ANTICHEAT_OK: no record to govern
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # Dev's look: its one request and its short wait; no answer is noted.
+        assert timeline.requests == [0.0]
+        assert outcome["status"] == "success", outcome
+        assert landing.merged == [float(commit_mod.BOT_REVIEW_WAIT_SECONDS)]
+        assert landing.note() is None
+
+    def test_bot_state_record_is_the_connectors_one_status_comment(self):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "running", layout="heading", trigger="PR opened")
+        running = {"commit_sha": BOT_STATE_HEAD, "status": "running",
+                   "has_any_findings": None, "has_unresolved_findings": None}
+        assert commit_mod._connector_review_record(timeline.pr) == running  # ANTICHEAT_OK: BOT STATE record reader
+        body = timeline.pr["comments"]["nodes"][0]["body"]
+        for author in ({"login": "founder", "__typename": "User"},
+                       {"login": "other-review-bot", "__typename": "Bot"},
+                       {"login": "chatgpt-codex-connector", "__typename": "User"}):
+            assert commit_mod._connector_review_record(  # ANTICHEAT_OK: a marker by another author is no record
+                {"comments": {"nodes": [{"author": author, "body": body}]}}) is None
+        assert commit_mod._connector_review_record(  # ANTICHEAT_OK: two status comments give no record
+            {"comments": {"nodes": [{"author": dict(BOT_STATE_BOT), "body": body}] * 2}}) is None
+        # A quoted copy is no second status comment.
+        assert commit_mod._connector_review_record({"comments": {"nodes": [  # ANTICHEAT_OK: one status comment
+            {"author": dict(BOT_STATE_BOT), "body": body},
+            {"author": dict(BOT_STATE_BOT), "body": "> " + body}]}}) == running
+
+    def test_bot_state_usage_limit_notice_keeps_dev_course(self, tmp_path, monkeypatch):
+        quota = "You have reached your Codex usage limits for code reviews."
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "completed", findings=False)
+        assert commit_mod._bot_state_record(timeline.pr, {}) is not None  # ANTICHEAT_OK: the record governs
+        assert commit_mod._bot_state_record(  # ANTICHEAT_OK: recovered local-review history keeps dev's course
+            timeline.pr, {"recovered_local_review_history": [{"identity": {}}]}) is None
+        timeline.comment(quota)
+        assert commit_mod._bot_state_record(timeline.pr, {}) is None  # ANTICHEAT_OK: a usage-limit notice keeps dev's course
+
+        # A notice seen during the record wait ends the look with dev's course.
+        waiting = _ConnectorTimeline()
+        waiting.status(BOT_STATE_HEAD, "running")
+        waiting.at(60, lambda: waiting.comment(quota))
+        path = tmp_path / "continuation.json"
+        _bot_state_continuation(path, BOT_STATE_HEAD)
+        monkeypatch.setattr(commit_mod, "time", SimpleNamespace(
+            time=waiting.time, monotonic=waiting.time, sleep=waiting.sleep))
+        asked = []
+        answer, pr_data = commit_mod._await_bot_review_answer(  # ANTICHEAT_OK: BOT STATE wait after a usage-limit notice
+            waiting.query, pr_data=waiting.query(), head_sha=BOT_STATE_HEAD, continuation_path=path,
+            request_review=lambda: asked.append(waiting.elapsed()), started_at=waiting.time())
+        assert answer is None and asked == []
+        assert pr_data["comments"]["nodes"][-1]["body"] == quota
+        assert waiting.elapsed() == 60.0
+        assert commit_mod._noted_bot_review_answer(path, BOT_STATE_HEAD) is None  # ANTICHEAT_OK: nothing noted
+
+    def test_bot_state_record_wait_retries_transient_query_errors(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "running")
+        timeline.at(100, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=False))
+        failures = {2, 3, 9}
+
+        def flaky_query():
+            data = timeline.query()
+            if len(timeline.queries) in failures:
+                raise subprocess.CalledProcessError(1, ["gh", "api", "graphql"], stderr="502")
+            return data
+
+        path = tmp_path / "continuation.json"
+        _bot_state_continuation(path, BOT_STATE_HEAD)
+        monkeypatch.setattr(commit_mod, "time", SimpleNamespace(
+            time=timeline.time, monotonic=timeline.time, sleep=timeline.sleep))
+        answer, pr_data = commit_mod._await_bot_review_answer(  # ANTICHEAT_OK: transient errors inside the BOT STATE wait
+            flaky_query, pr_data=timeline.query(), head_sha=BOT_STATE_HEAD, continuation_path=path,
+            request_review=lambda: pytest.fail("no request while the head's review runs"),
+            started_at=timeline.time())
+        assert answer == {"commit": BOT_STATE_HEAD, "has_any_findings": False}
+        # The reading query 30 s after the answer failed once and was retried.
+        assert timeline.queries[-3:] == [105.0, 135.0, 150.0]
+        assert pr_data["headRefOid"] == BOT_STATE_HEAD
+
+    @pytest.mark.parametrize("findings", [True, False], ids=["finding", "clean"])
+    def test_bot_state_record_created_during_dev_wait_switches_to_the_record_wait(
+        self, tmp_path, monkeypatch, findings,
+    ):
+        timeline = _ConnectorTimeline()
+        timeline.at(20, lambda: timeline.status(BOT_STATE_HEAD, "running"))
+        if findings:
+            timeline.at(298, lambda: timeline.thread(
+                "PRRT_record", "**P1** found by the recorded review", commit_sha=BOT_STATE_HEAD))
+        timeline.at(300, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=findings))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # Dev asked once; the record seen at 20 s took over its wait, which
+        # had 60 s at most.
+        assert timeline.requests == [0.0]
+        assert 300 > commit_mod.BOT_REVIEW_ACK_WAIT_SECONDS
+        assert max(timeline.queries) == 335.0
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": findings}
+        if findings:
+            # Its finding reaches the repair round.
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, _)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_record"]
+            assert landing.merged == []
+        else:
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [335.0] and landing.remediation == []
+
+    @pytest.mark.parametrize("change", ["head-moved", "comments-incomplete", "head-moved-while-waiting"])
+    def test_bot_state_queries_are_checked_as_on_dev(self, tmp_path, monkeypatch, change):
+        timeline = _ConnectorTimeline()
+        if change == "head-moved-while-waiting":
+            timeline.status(BOT_STATE_HEAD, "running")
+            timeline.at(100, lambda: timeline.pr.update(headRefOid=BOT_STATE_MOVED))
+            timeline.at(300, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=False))
+        else:
+            timeline.status(BOT_STATE_HEAD, "completed", findings=False)
+        if change == "head-moved":
+            timeline.at(10, lambda: timeline.pr.update(headRefOid=BOT_STATE_MOVED))
+        elif change == "comments-incomplete":
+            def cut_off_earlier_comments():
+                # GitHub returns the last page alone: the later comment is on
+                # it, the status comment written before it is not.
+                timeline.comment("Merging once CI is green.", author={"login": "founder", "__typename": "User"})
+                comments = timeline.pr["comments"]
+                comments["nodes"] = [node for node in comments["nodes"] if node["databaseId"] != 7001]
+                comments["pageInfo"].update(hasPreviousPage=True)
+            timeline.at(10, cut_off_earlier_comments)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"][0].startswith("Review query failed: ")
+        assert ("complete comments" if change == "comments-incomplete" else "PR head moved") in outcome["errors"][0]
+        assert timeline.requests == [] and landing.merged == [] and landing.remediation == []
+        if change == "comments-incomplete":
+            # The query 30 s after the completed record returned the page
+            # without the status comment, and the landing ended there.
+            assert timeline.queries == [0.0, 30.0]
+            assert [node["databaseId"] for node in timeline.pr["comments"]["nodes"]] == [8001]
+            assert timeline.pr["comments"]["pageInfo"]["hasPreviousPage"] is True
+
+    @pytest.mark.parametrize("answer", ["clean", "finding-shown", "finding-not-shown"])
+    def test_bot_state_record_running_again_keeps_the_answer_seen(self, tmp_path, monkeypatch, answer):
+        timeline = _ConnectorTimeline()
+        if answer == "finding-shown":
+            timeline.thread("PRRT_seen", "**P1** found in the head", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=answer != "clean")
+        # A person asks for another review of the same commit; it runs at the
+        # reading query.
+        timeline.at(5, lambda: timeline.comment("@codex review", author={"login": "founder", "__typename": "User"}))
+        timeline.at(10, lambda: timeline.status(BOT_STATE_HEAD, "running"))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert timeline.queries[:2] == [0.0, 30.0] and timeline.requests == []
+        assert "🔄 Running" in timeline.pr["comments"]["nodes"][0]["body"]
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": answer != "clean"}
+        if answer == "clean":
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [30.0]
+        elif answer == "finding-shown":
+            # The finding the query shows reaches the repair round.
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, _)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_seen"]
+            assert landing.merged == []
+        else:
+            # Findings, none of them shown: the stop of case (f).
+            assert outcome["status"] == "bot_findings_pending", outcome
+            assert "does not show" in outcome["errors"][0]
+            assert landing.remediation == [] and landing.merged == []
+
+    @pytest.mark.parametrize("second", [
+        "completed-clean", "completed-finding", "timeout-finding-shown", "timeout-closed-thread",
+        "timeout-neither",
+    ])
+    def test_bot_state_later_start_after_a_findings_stop(self, tmp_path, monkeypatch, second):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+        first = landing.run()
+        assert first["status"] == "bot_findings_pending" and "does not show" in first["errors"][0]
+        noted = {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+        assert landing.note() == noted
+
+        # Between the two starts the continuation record is written again for
+        # the same commit; the note is still there.
+        commit_mod.write_continuation_record(
+            landing.continuation, handoff_sha="handoff-sha", target_branch=BOT_STATE_BRANCH,
+            commit_sha=BOT_STATE_HEAD, receipt_decision="COMMIT_GO", pr_number="673",
+            steps_completed=list(BOT_STATE_STEPS))
+        assert landing.note() == noted
+
+        # Somebody asked for another review of the same commit: the later start
+        # finds it running and waits without asking.
+        timeline.status(BOT_STATE_HEAD, "running")
+        started = timeline.elapsed()
+        if second == "completed-finding":
+            timeline.at(started + 298, lambda: timeline.thread(
+                "PRRT_shown", "**P1** now shown", commit_sha=BOT_STATE_HEAD))
+        if second.startswith("completed"):
+            timeline.at(started + 300, lambda: timeline.status(
+                BOT_STATE_HEAD, "completed", findings=second == "completed-finding"))
+        elif second == "timeout-finding-shown":
+            timeline.at(started + 500, lambda: timeline.thread(
+                "PRRT_shown", "**P1** now shown", commit_sha=BOT_STATE_HEAD))
+        elif second == "timeout-closed-thread":
+            timeline.at(started + 500, lambda: timeline.thread(
+                "PRRT_closed", "**P1** closed by a person", commit_sha=BOT_STATE_HEAD, resolved=True))
+
+        outcome = landing.run()
+
+        assert timeline.requests == []
+        if second.startswith("completed"):
+            # A review completed within the 15 minutes is the answer.
+            assert timeline.elapsed() - started == 330.0
+            assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": second == "completed-finding"}
+            assert not any("the answer noted for it counts" in line for line in landing.log)
+        else:
+            # Not completed by then: the noted answer counts.
+            assert timeline.elapsed() - started == 900.0
+            assert any("the answer noted for it counts" in line for line in landing.log)
+            assert landing.note() == noted
+        if second in ("completed-finding", "timeout-finding-shown"):
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, _)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_shown"]
+            assert landing.merged == []
+        elif second in ("completed-clean", "timeout-closed-thread"):
+            assert outcome["status"] == "success", outcome
+            assert landing.remediation == []
+            assert landing.merged == [started + (330.0 if second == "completed-clean" else 900.0)]
+        else:
+            # Neither: the same stop again, and nothing merged.
+            assert outcome["status"] == "bot_findings_pending", outcome
+            assert "does not show" in outcome["errors"][0]
+            assert landing.remediation == [] and landing.merged == []
+
+    @pytest.mark.parametrize("newer", ["findings-not-shown", "findings-shown-later", "nothing-found"])
+    def test_bot_state_another_completed_record_at_the_reading_query_is_the_answer(
+        self, tmp_path, monkeypatch, newer,
+    ):
+        timeline = _ConnectorTimeline()
+        first_found = newer == "nothing-found"
+        timeline.status(BOT_STATE_HEAD, "completed", findings=first_found)
+        # A person asks for another review of the same commit; it completes
+        # with the other answer before the reading query 30 s later.
+        timeline.at(5, lambda: timeline.comment("@codex review", author={"login": "founder", "__typename": "User"}))
+        timeline.at(7, lambda: timeline.status(BOT_STATE_HEAD, "running"))
+        timeline.at(25, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=not first_found))
+        if newer == "findings-shown-later":
+            timeline.at(45, lambda: timeline.thread("PRRT_newer", "**P1** found again", commit_sha=BOT_STATE_HEAD))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # It is the last completed record seen: noted, and its findings are
+        # read from a query made 30 s after seeing it.
+        assert timeline.queries[:3] == [0.0, 30.0, 60.0] and timeline.requests == []
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": not first_found}
+        assert any("completed another review" in line for line in landing.log)
+        if newer == "findings-not-shown":
+            assert outcome["status"] == "bot_findings_pending", outcome
+            assert "does not show" in outcome["errors"][0]
+            assert landing.remediation == [] and landing.merged == []
+        elif newer == "findings-shown-later":
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, _)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_newer"]
+            assert landing.merged == []
+        else:
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [60.0] and landing.remediation == []
+
+    def test_bot_state_completed_record_after_the_wait_replaces_the_noted_answer(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "running")
+        path = tmp_path / "continuation.json"
+        _bot_state_continuation(path, BOT_STATE_HEAD)
+        commit_mod._note_bot_review_answer(  # ANTICHEAT_OK: an earlier start's note
+            path, {"commit": BOT_STATE_HEAD, "has_any_findings": True})
+        # The review completes just before the last query of the window, which
+        # fails transiently; the reading query made then shows it, and its
+        # findings are read from a query made 30 s after that.
+        timeline.at(895, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=False))
+
+        def flaky_query():
+            data = timeline.query()
+            if timeline.queries.count(900.0) == 1:
+                raise subprocess.CalledProcessError(1, ["gh", "api", "graphql"], stderr="502")
+            return data
+
+        monkeypatch.setattr(commit_mod, "time", SimpleNamespace(
+            time=timeline.time, monotonic=timeline.time, sleep=timeline.sleep))
+        log = []
+        answer, pr_data = commit_mod._await_bot_review_answer(  # ANTICHEAT_OK: noted answer and a later completed record
+            flaky_query, pr_data=timeline.query(), head_sha=BOT_STATE_HEAD, continuation_path=path,
+            request_review=lambda: pytest.fail("no request while the head's review runs"),
+            started_at=timeline.time(), log=log.append)
+        assert answer == {"commit": BOT_STATE_HEAD, "has_any_findings": False}
+        assert commit_mod._noted_bot_review_answer(path, BOT_STATE_HEAD) == answer  # ANTICHEAT_OK: noted in its turn
+        assert timeline.queries[-3:] == [900.0, 900.0, 930.0]
+        assert "✅ Completed" in pr_data["comments"]["nodes"][0]["body"]
+        assert any("the answer noted for it counts" in line for line in log)
+        assert any("completed another review" in line for line in log)
+
+    @pytest.mark.parametrize("newer", ["finding-shown-later", "finding-not-shown"])
+    def test_bot_state_answer_seen_after_the_window_gets_its_own_reading_query(
+        self, tmp_path, monkeypatch, newer,
+    ):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "running")
+        # The review completes, finding nothing, just before the last query of
+        # the window. A person asks for another review of the same commit; it
+        # completes with a finding before the reading query 30 s later, which
+        # is made after the window.
+        timeline.at(890, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=False))
+        timeline.at(905, lambda: timeline.comment("@codex review", author={"login": "founder", "__typename": "User"}))
+        timeline.at(910, lambda: timeline.status(BOT_STATE_HEAD, "running"))
+        timeline.at(925, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=True))
+        if newer == "finding-shown-later":
+            timeline.at(950, lambda: timeline.thread(
+                "PRRT_late", "**P1** found by the later review", commit_sha=BOT_STATE_HEAD))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # The later answer is the last completed record seen: noted, and its
+        # findings are read from a query made 30 s after seeing it, also once
+        # the 15 minutes are over.
+        assert timeline.queries[-3:] == [900.0, 930.0, 960.0] and timeline.requests == []
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+        assert any("completed another review" in line for line in landing.log)
+        if newer == "finding-shown-later":
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, _)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_late"]
+        else:
+            assert outcome["status"] == "bot_findings_pending", outcome
+            assert "does not show" in outcome["errors"][0]
+            assert landing.remediation == []
+        assert landing.merged == []
+
+    def test_bot_state_answer_that_keeps_changing_ends_the_look_with_dev_error(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "completed", findings=False)
+        # The record shows another answer at every reading query.
+        for at, found in ((10, True), (40, False), (70, True), (100, False), (130, True)):
+            timeline.at(at, lambda found=found: timeline.status(BOT_STATE_HEAD, "completed", findings=found))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # Three changes are followed, each read 30 s after it was seen; the
+        # fourth is noted and ends the look with dev's error.
+        assert commit_mod.BOT_STATE_ANSWER_CHANGES_MAX == 3
+        assert timeline.queries == [0.0, 30.0, 60.0, 90.0, 120.0]
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"][0].startswith("Review query failed: ")
+        assert "more than 3 times within one look" in outcome["errors"][0]
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": False}
+        assert timeline.requests == [] and landing.merged == [] and landing.remediation == []
+
+    @pytest.mark.parametrize("fault", ["record-missing", "write-fails"])
+    def test_bot_state_answer_that_cannot_be_noted_stops_with_an_error(self, tmp_path, monkeypatch, fault):
+        timeline = _ConnectorTimeline()
+        timeline.status(BOT_STATE_HEAD, "completed", findings=False)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline, continuation=fault != "record-missing")
+        if fault == "write-fails":
+            real_write = commit_mod._atomic_write_fsynced_json  # ANTICHEAT_OK: wrap the real record write to make it fail
+
+            def write(path, payload):
+                if commit_mod.BOT_REVIEW_ANSWER_KEY in payload:
+                    raise OSError("No space left on device")
+                return real_write(path, payload)
+
+            monkeypatch.setattr(commit_mod, "_atomic_write_fsynced_json", write)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"][0].startswith("Bot review answer could not be noted: ")
+        assert landing.merged == [] and landing.remediation == [] and timeline.requests == []
+
+    def test_bot_state_answer_note_survives_same_commit_writes_only(self, tmp_path):
+        path = tmp_path / "continuation.json"
+        _bot_state_continuation(path, BOT_STATE_HEAD)
+        commit_mod._note_bot_review_answer(  # ANTICHEAT_OK: BOT STATE note in the continuation record
+            path, {"commit": BOT_STATE_HEAD, "has_any_findings": True})
+
+        def write(commit_sha):
+            commit_mod.write_continuation_record(
+                path, handoff_sha="handoff-sha", target_branch=BOT_STATE_BRANCH, commit_sha=commit_sha,
+                receipt_decision="COMMIT_GO", pr_number="673", steps_completed=list(BOT_STATE_STEPS))
+
+        write(BOT_STATE_HEAD)
+        assert commit_mod._noted_bot_review_answer(path, BOT_STATE_HEAD) == {  # ANTICHEAT_OK: kept on a same-commit write
+            "commit": BOT_STATE_HEAD, "has_any_findings": True}
+        # A note about another commit says nothing about this one.
+        assert commit_mod._noted_bot_review_answer(path, BOT_STATE_REPAIRED) is None  # ANTICHEAT_OK: other commit
+        write(BOT_STATE_REPAIRED)
+        assert commit_mod.BOT_REVIEW_ANSWER_KEY not in json.loads(path.read_text())
+
+    def test_bot_state_repair_round_reads_the_new_heads_record(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_first", "**P1** first defect", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+
+        def push():
+            # The repair changed the first finding's line.
+            timeline.pr["reviewThreads"]["nodes"][0]["isOutdated"] = True
+
+        lane = _BotStateRepairRound(tmp_path, monkeypatch, timeline, pushed=BOT_STATE_REPAIRED,
+                                    edits=[True, False], on_push=push)
+        findings = lane.findings()
+        # The old commit's late "found nothing" comment; the new head's review
+        # shows running after 75 s and completes with a finding at 6 minutes.
+        timeline.at(30, lambda: timeline.comment(
+            SERVICE_CLEAR.replace("`b27d1d8861`", f"`{BOT_STATE_HEAD[:10]}`")))
+        timeline.at(75, lambda: timeline.status(BOT_STATE_REPAIRED, "running"))
+        timeline.at(358, lambda: timeline.thread(
+            "PRRT_new", "**P1** new defect in the repair", commit_sha=BOT_STATE_REPAIRED))
+        timeline.at(360, lambda: timeline.status(BOT_STATE_REPAIRED, "completed", findings=True))
+
+        outcome = lane.run(findings)
+
+        # The record named the old commit, so the script asked once.
+        assert timeline.requests == [0.0]
+        assert lane.note() == {"commit": BOT_STATE_REPAIRED, "has_any_findings": True}
+        assert max(timeline.queries) == 390.0
+        # The new finding reached the next round; nothing landed.
+        assert len(lane.prompts) == 2
+        assert "first defect" in lane.prompts[0] and "new defect in the repair" in lane.prompts[1]
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["remediation_rounds_attempted"] == 2
+        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_new"]
+
+    def test_bot_state_repair_round_ends_clean_on_the_new_heads_record(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_first", "**P1** first defect", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+
+        def push():
+            timeline.pr["reviewThreads"]["nodes"][0]["isOutdated"] = True
+
+        lane = _BotStateRepairRound(tmp_path, monkeypatch, timeline, pushed=BOT_STATE_REPAIRED,
+                                    edits=[True], on_push=push)
+        findings = lane.findings()
+        timeline.at(45, lambda: timeline.status(BOT_STATE_REPAIRED, "running"))
+        timeline.at(200, lambda: timeline.status(BOT_STATE_REPAIRED, "completed", findings=False))
+
+        outcome = lane.run(findings)
+
+        assert outcome is None
+        assert timeline.requests == [0.0]
+        assert max(timeline.queries) == 240.0
+        answer = {"commit": BOT_STATE_REPAIRED, "has_any_findings": False}
+        assert lane.note() == answer
+        assert lane.ledger["answer"] == answer and lane.ledger["pushed"] == {BOT_STATE_REPAIRED}
+
+    # ── BOT STATE: an answer first seen after the wait ended ───────────
+
+    @pytest.mark.parametrize("wait,late", [
+        ("record-wait", "findings-shown-later"),
+        ("record-wait", "findings-not-shown"),
+        ("record-wait", "clean"),
+        ("record-wait", "note-fails"),
+        ("dev-wait", "findings-shown-later"),
+        ("dev-wait", "findings-not-shown"),
+    ])
+    def test_bot_state_answer_first_seen_in_the_refresh_after_the_wait_is_the_answer(
+        self, tmp_path, monkeypatch, wait, late,
+    ):
+        timeline = _ConnectorTimeline()
+        if wait == "record-wait":
+            # The head's review runs when the look starts and still runs at
+            # the look's last query, 15 minutes later.
+            timeline.status(BOT_STATE_HEAD, "running")
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        def complete():
+            # The review completes after the wait's last query and before the
+            # refresh that follows it.
+            timeline.status(BOT_STATE_HEAD, "completed", findings=late != "clean")
+            if late == "findings-shown-later":
+                timeline.at(timeline.elapsed() + 20, lambda: timeline.thread(
+                    "PRRT_late", "**P1** found by the late review", commit_sha=BOT_STATE_HEAD))
+
+        landing.log = LogTrigger("refreshing PR state before merge", complete)
+        if late == "note-fails":
+            real_write = commit_mod._atomic_write_fsynced_json  # ANTICHEAT_OK: wrap the real record write to make it fail
+
+            def write(path, payload):
+                if commit_mod.BOT_REVIEW_ANSWER_KEY in payload:
+                    raise OSError("No space left on device")
+                return real_write(path, payload)
+
+            monkeypatch.setattr(commit_mod, "_atomic_write_fsynced_json", write)
+
+        outcome = landing.run()
+
+        # The record wait asks nothing while the head's review runs; dev's
+        # short wait asked as on dev. Both ended without an answer.
+        wait_end = float(commit_mod.BOT_STATE_WAIT_SECONDS if wait == "record-wait"
+                         else commit_mod.BOT_REVIEW_WAIT_SECONDS)
+        assert timeline.requests == ([] if wait == "record-wait" else [0.0])
+        assert any("bot review timed out" in line for line in landing.log)
+        # The wait's last query and the refresh.
+        assert timeline.queries.count(wait_end) == 2
+        if late == "note-fails":
+            assert outcome["status"] == "error", outcome
+            assert outcome["errors"][0].startswith("Bot review answer could not be noted: ")
+            assert landing.merged == [] and landing.remediation == []
+            return
+        # The completed record in the refresh is the answer: noted, and its
+        # findings read from a query made 30 s after the refresh showed it.
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": late != "clean"}
+        assert [query for query in timeline.queries if query > wait_end][:1] == [wait_end + 30]
+        if late == "clean":
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [wait_end + 30] and landing.remediation == []
+        elif late == "findings-not-shown":
+            assert outcome["status"] == "bot_findings_pending", outcome
+            assert outcome["errors"] == [
+                f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {BOT_STATE_HEAD[:8]} that GitHub "
+                "does not show; nothing it found in this commit can be repaired yet"]
+            assert landing.merged == [] and landing.remediation == []
+        else:
+            # Its finding reaches the repair round instead of being deferred
+            # as after a wait without an answer.
+            assert outcome.get("repair_round_entered"), outcome
+            [(findings, kwargs)] = landing.remediation
+            assert [finding["thread_id"] for finding in findings] == ["PRRT_late"]
+            assert kwargs["head_sha"] == BOT_STATE_HEAD
+            assert landing.merged == []
+
+    # ── BOT STATE: an incomplete query in dev's short wait ─────────────
+
+    @pytest.mark.parametrize("gap", ["comments", "reviewThreads", "latestReviews", "thread-comments"])
+    def test_bot_state_record_check_of_an_incomplete_query_raises_dev_error(self, gap):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_one", "**P1** defect", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        complete = timeline.query()
+        without_record = copy.deepcopy(complete)
+        without_record["comments"]["nodes"] = []
+        assert commit_mod._bot_state_record_appeared(complete, {}) is True  # ANTICHEAT_OK: record check of a complete query
+        assert commit_mod._bot_state_record_appeared(without_record, {}) is False  # ANTICHEAT_OK: complete query, no record
+        incomplete = copy.deepcopy(complete)
+        if gap == "comments":
+            # The status comment is on the part GitHub did not return.
+            incomplete["comments"]["nodes"] = []
+            incomplete["comments"]["pageInfo"]["hasPreviousPage"] = True
+        elif gap == "reviewThreads":
+            incomplete["reviewThreads"]["pageInfo"]["hasNextPage"] = True
+        elif gap == "latestReviews":
+            incomplete["latestReviews"]["pageInfo"]["hasNextPage"] = True
+        else:
+            incomplete["reviewThreads"]["nodes"][0]["comments"]["pageInfo"]["hasPreviousPage"] = True
+        with pytest.raises(ValueError, match="^Review requires complete "):
+            commit_mod._bot_state_record_appeared(incomplete, {})  # ANTICHEAT_OK: an incomplete query is dev's error, not "no record"
+
+    def test_bot_state_dev_wait_ends_at_an_incomplete_query_before_reading_it(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+
+        def incomplete():
+            # GitHub returns the comments incompletely; the connector's status
+            # comment is on the missing part, and its formal review of the
+            # head, a signal of dev's wait, is in the query.
+            timeline.pr["comments"]["pageInfo"]["hasPreviousPage"] = True
+            timeline.pr["latestReviews"]["nodes"].append({
+                "author": dict(BOT_STATE_BOT), "body": "Codex Review: Didn't find any major issues.",
+                "state": "COMMENTED", "submittedAt": timeline.stamp(), "commit": {"oid": BOT_STATE_HEAD}})
+
+        timeline.at(10, incomplete)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # No record at the look's start: dev's wait asked as on dev. Its query
+        # at 10 s is checked before anything is read from it and ends the
+        # landing with dev's error; its formal review was not read.
+        assert timeline.requests == [0.0]
+        assert timeline.queries == [0.0, 0.0, 5.0, 10.0]
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"] == ["Review query failed: Review requires complete comments evidence"]
+        assert not any("review observed" in line for line in landing.log)
+        assert landing.merged == [] and landing.remediation == []
+
+    def test_bot_state_repair_round_dev_wait_ends_at_an_incomplete_query(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_first", "**P1** first defect", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        real_query = timeline.query
+        armed = []
+
+        def query():
+            if armed:
+                armed.clear()
+                raise subprocess.CalledProcessError(1, ["gh", "api", "graphql"], stderr="HTTP 502")
+            return real_query()
+
+        def push():
+            # The round's look query fails transiently, so dev's wait looks.
+            # Its first query is incomplete: the status comment is on the part
+            # GitHub did not return, and the connector's formal review of the
+            # repair commit, a signal of dev's wait, is in it.
+            armed.append(True)
+            timeline.pr["comments"]["nodes"] = [
+                node for node in timeline.pr["comments"]["nodes"] if node["databaseId"] != 7001]
+            timeline.pr["comments"]["pageInfo"]["hasPreviousPage"] = True
+            timeline.pr["latestReviews"]["nodes"].append({
+                "author": dict(BOT_STATE_BOT), "body": "Codex Review: Didn't find any major issues.",
+                "state": "COMMENTED", "submittedAt": timeline.stamp(),
+                "commit": {"oid": BOT_STATE_REPAIRED}})
+
+        monkeypatch.setattr(timeline, "query", query)
+        lane = _BotStateRepairRound(tmp_path, monkeypatch, timeline, pushed=BOT_STATE_REPAIRED,
+                                    edits=[True, False], on_push=push)
+        findings = lane.findings()
+
+        outcome = lane.run(findings)
+
+        # Dev's wait asked once; its first query ends the round with dev's
+        # bail-out before its formal review or its threads are read.
+        assert timeline.requests == [0.0]
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["review_wait_failure_class"] == "ValueError"
+        assert outcome["remediation_rounds_attempted"] == 1 and len(lane.prompts) == 1
+        assert not any("review observed" in line for line in lane.log)
+
+    @pytest.mark.parametrize("record", ["none", "names-the-commit-before"])
+    def test_bot_state_repair_round_incomplete_recheck_after_the_wait_stops_the_round(
+        self, tmp_path, monkeypatch, record,
+    ):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_first", "**P1** first defect", commit_sha=BOT_STATE_HEAD)
+        if record == "names-the-commit-before":
+            timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+
+        def incomplete():
+            # GitHub returns the comments of the recheck incompletely; a
+            # completed record about the repair commit is on the missing part.
+            timeline.status(BOT_STATE_REPAIRED, "completed", findings=False)
+            timeline.pr["comments"]["nodes"] = [
+                node for node in timeline.pr["comments"]["nodes"] if node["databaseId"] != 7001]
+            timeline.pr["comments"]["pageInfo"]["hasPreviousPage"] = True
+
+        lane = _BotStateRepairRound(tmp_path, monkeypatch, timeline, pushed=BOT_STATE_REPAIRED,
+                                    edits=[True, False])
+        lane.log = LogTrigger("review wait failed after round 1", incomplete)
+        findings = lane.findings()
+
+        outcome = lane.run(findings)
+
+        # The round's wait ended without an answer: dev's short wait without a
+        # record, the record wait with one. The recheck that follows it is
+        # checked before anything is read from it, with or without a record:
+        # the round stops with its fallback, nothing is auto-deferred, and the
+        # round does not go on to the merge.
+        wait_end = float(commit_mod.BOT_REVIEW_WAIT_SECONDS if record == "none"
+                         else commit_mod.BOT_STATE_WAIT_SECONDS)
+        assert timeline.requests == [0.0]
+        assert timeline.queries[-1] == wait_end
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["review_wait_timeout"] is True
+        assert outcome["review_wait_failure_class"] == "ValueError"
+        assert outcome["remediation_rounds_attempted"] == 1 and len(lane.prompts) == 1
+        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_first"]
+        assert any("recheck failed with ValueError: Review requires complete comments evidence" in line
+                   for line in lane.log)
+        assert not any("skipping auto-defer" in line or "auto-deferring" in line for line in lane.log)
+        assert lane.note() is None
+
+    # ── BOT STATE: a record first seen after dev's short wait ──────────
+
+    @pytest.mark.parametrize("findings", [True, False], ids=["finding", "clean"])
+    @pytest.mark.parametrize("seen", ["query-timeout", "created-at-refresh"])
+    def test_bot_state_record_first_seen_after_dev_wait_is_waited_for(
+        self, tmp_path, monkeypatch, seen, findings,
+    ):
+        timeline = _ConnectorTimeline()
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        def running():
+            timeline.status(BOT_STATE_HEAD, "running")
+
+        hits = []
+        if seen == "query-timeout":
+            # The head's review shows running from 20 s, but dev's poll at
+            # 15 s waits out the review query's own timeout; the wait ends at
+            # its deadline with that error, without having seen the record.
+            timeline.at(20, running)
+            hits = review_query_faults(monkeypatch, commit_mod, timeline, landing.run_command,
+                                       [(15, "timeout")])
+        else:
+            # The connector creates its status comment after the wait's last
+            # query and before the refresh that follows it.
+            landing.log = LogTrigger("refreshing PR state before merge", running)
+        if findings:
+            timeline.at(298, lambda: timeline.thread(
+                "PRRT_record", "**P1** found by the recorded review", commit_sha=BOT_STATE_HEAD))
+        timeline.at(300, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=findings))
+
+        outcome = landing.run()
+
+        # Dev's wait asked once and ended at its deadline; the refresh was the
+        # first query to show the record, and the look went on waiting for the
+        # completed record within its 15 minutes, without another request.
+        assert hits == ([(15.0, "timeout", 30)] if seen == "query-timeout" else [])
+        assert timeline.requests == [0.0]
+        assert any("bot review timed out" in line for line in landing.log)
+        assert float(commit_mod.BOT_REVIEW_WAIT_SECONDS) in timeline.queries
+        assert any("status record first seen after the short wait" in line for line in landing.log)
+        # Its findings are read from a query made 30 s after the completed record.
+        assert max(timeline.queries) == 330.0
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": findings}
+        if findings:
+            # Its finding reaches the repair round; nothing is merged.
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, kwargs)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_record"]
+            assert kwargs["head_sha"] == BOT_STATE_HEAD
+            assert landing.merged == []
+        else:
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [330.0] and landing.remediation == []
+
+    @pytest.mark.parametrize("late", ["never-completes", "completes-after-the-window"])
+    def test_bot_state_record_first_seen_after_dev_wait_keeps_the_looks_window(
+        self, tmp_path, monkeypatch, late,
+    ):
+        timeline = _ConnectorTimeline()
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+        timeline.at(20, lambda: timeline.status(BOT_STATE_HEAD, "running"))
+        hits = review_query_faults(monkeypatch, commit_mod, timeline, landing.run_command,
+                                   [(15, "timeout")])
+
+        def complete():
+            # The review completes after the window's last query and before
+            # the query made when the window is over.
+            timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+            timeline.thread("PRRT_late", "**P1** found after the window", commit_sha=BOT_STATE_HEAD)
+
+        if late == "completes-after-the-window":
+            landing.log = LogTrigger("the look goes on as after dev's wait", complete)
+
+        outcome = landing.run()
+
+        # The record first seen at the refresh kept the look waiting until 15
+        # minutes after the look began, not after the refresh, and nothing
+        # more was asked; then a query was made, as after dev's wait.
+        window_end = float(commit_mod.BOT_STATE_WAIT_SECONDS)
+        assert hits == [(15.0, "timeout", 30)]
+        assert timeline.requests == [0.0]
+        # The window's last query and the one made then; before a merge, the
+        # draft check makes one more.
+        assert timeline.queries.count(window_end) == (3 if late == "never-completes" else 2)
+        if late == "never-completes":
+            # No answer, and none noted: dev's course after its wait.
+            assert landing.note() is None
+            assert max(timeline.queries) == window_end
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [window_end] and landing.remediation == []
+        else:
+            # A completed record first seen in that query is the answer:
+            # noted, and its findings read from a query made 30 s later.
+            assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+            assert max(timeline.queries) == window_end + 30
+            assert outcome.get("repair_round_entered"), outcome
+            [(found, _)] = landing.remediation
+            assert [finding["thread_id"] for finding in found] == ["PRRT_late"]
+            assert landing.merged == []
+
+    def test_bot_state_refresh_after_the_record_wait_waits_no_more(self, tmp_path, monkeypatch):
+        timeline = _ConnectorTimeline()
+        # The record governs from the look's start; the head's review never
+        # completes.
+        timeline.status(BOT_STATE_HEAD, "running")
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        # The record wait used the look's 15 minutes; its refresh is looked at
+        # once, as before, and is no query of dev's short wait.
+        window_end = float(commit_mod.BOT_STATE_WAIT_SECONDS)
+        # The wait's last query, the refresh and the draft check before the merge.
+        assert timeline.queries.count(window_end) == 3 and max(timeline.queries) == window_end
+        assert not any("first seen after the short wait" in line for line in landing.log)
+        assert timeline.requests == [] and landing.note() is None
+        assert outcome["status"] == "success", outcome
+        assert landing.merged == [window_end]
+
+    @pytest.mark.parametrize("seen", ["query-timeout", "created-at-recheck", "names-the-commit-before"])
+    def test_bot_state_repair_round_record_first_seen_after_dev_wait_is_waited_for(
+        self, tmp_path, monkeypatch, seen,
+    ):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_first", "**P1** first defect", commit_sha=BOT_STATE_HEAD)
+        if seen == "names-the-commit-before":
+            # The first look's record names the commit before the repair.
+            timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+
+        def push():
+            # The repair changed the first finding's line, so GitHub marks its
+            # thread outdated (PR #1361).
+            timeline.pr["reviewThreads"]["nodes"][0]["isOutdated"] = True
+
+        lane = _BotStateRepairRound(tmp_path, monkeypatch, timeline, pushed=BOT_STATE_REPAIRED,
+                                    edits=[True, False], on_push=push)
+        findings = lane.findings()
+
+        def running():
+            timeline.status(BOT_STATE_REPAIRED, "running")
+
+        hits = []
+        if seen == "query-timeout":
+            # No record yet: the connector creates its status comment while
+            # dev's wait runs, and dev's poll at 15 s waits out the review
+            # query's own timeout, so the wait ends without having seen it.
+            timeline.at(20, running)
+            hits = review_query_faults(monkeypatch, commit_mod, timeline, lane.run_command,
+                                       [(15, "timeout")])
+        elif seen == "created-at-recheck":
+            # No record yet: the connector creates its status comment after
+            # the wait's last query and before the recheck.
+            lane.log = LogTrigger("review wait failed after round 1", running)
+        else:
+            # The round's look query fails, so dev's wait asks and looks; both
+            # of its queries wait out the review query's timeout, and the
+            # recheck is the first query to show the record of the commit
+            # before. The repair commit's review runs from 75 s.
+            timeline.at(75, running)
+            hits = review_query_faults(monkeypatch, commit_mod, timeline, lane.run_command,
+                                       [(0, "error"), (0, "timeout"), (0, "timeout")])
+        timeline.at(298, lambda: timeline.thread(
+            "PRRT_new", "**P1** new defect in the repair", commit_sha=BOT_STATE_REPAIRED))
+        timeline.at(300, lambda: timeline.status(BOT_STATE_REPAIRED, "completed", findings=True))
+
+        outcome = lane.run(findings)
+
+        # Dev's wait asked once; the recheck went on waiting for the repair
+        # commit's completed record within the round's 15 minutes, without
+        # another request.
+        assert hits == {
+            "query-timeout": [(15.0, "timeout", 30)],
+            "created-at-recheck": [],
+            "names-the-commit-before": [(0.0, "error", 30), (0.0, "timeout", 30), (35.0, "timeout", 30)],
+        }[seen]
+        recheck = 65.0 if seen == "names-the-commit-before" else float(commit_mod.BOT_REVIEW_WAIT_SECONDS)
+        assert timeline.requests == [0.0]
+        assert any("review wait failed after round 1" in line for line in lane.log)
+        assert recheck in timeline.queries
+        assert any("status record first seen after the short wait" in line for line in lane.log)
+        assert lane.note() == {"commit": BOT_STATE_REPAIRED, "has_any_findings": True}
+        assert max(timeline.queries) == (335.0 if seen == "names-the-commit-before" else 330.0)
+        # The new finding reached the next round instead of the merge.
+        assert len(lane.prompts) == 2
+        assert "first defect" in lane.prompts[0] and "new defect in the repair" in lane.prompts[1]
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["remediation_rounds_attempted"] == 2
+        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_new"]
+        assert not any("skipping auto-defer" in line or "auto-deferring" in line for line in lane.log)
 
     def test_post_commit_ignores_outdated_prior_cycle_bot_threads(
         self, tmp_path, monkeypatch, isolated_pr_lifecycle,
