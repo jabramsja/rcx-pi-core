@@ -50,6 +50,7 @@ Run: pytest tests/docs/test_doc_contracts.py -v
 | [EngineNewFixContract.v0.md](core/EngineNewFixContract.v0.md) | EngineNew Fix Contract v0 |
 | [EngineNewsStructural.v0.md](core/EngineNewsStructural.v0.md) | Recurrence Structural Specification v0 |
 | [EntropyBudget.md](core/EntropyBudget.md) | RCX Entropy Budget (Contract) |
+| [FixpointEvaluator.v0.md](core/FixpointEvaluator.v0.md) | The evaluator as a Mu program |
 | [G8CpsFeasibility.v0.md](core/G8CpsFeasibility.v0.md) | G8 CPS Feasibility Study v0 |
 | [HemisphereExecutionChecklist.v0.md](core/HemisphereExecutionChecklist.v0.md) | Hemisphere Metabolization Execution Checklist v0 |
 | [L3SubstrateArchitecture.v0.md](core/L3SubstrateArchitecture.v0.md) | L3 Substrate Portability Architecture |

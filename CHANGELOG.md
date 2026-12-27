@@ -6,6 +6,53 @@ merge ledger. For live recent wave chronology, use `TASKS.md` plus
 
 ## 2026-12-27
 
+### Mu evaluator as a Mu program: the kernel's rules run as a registered program (local Phase B; native delivery pending)
+
+- New `mu/programs/fixpoint_evaluator.v1.json` holds 28 projections: the
+  image of each projection of kernel.v1, match.v2 and subst.v2, in their
+  order, with each of the 40 field names of their table (the names in their
+  patterns and bodies, and var, _type, head and tail) prefixed by `q_`. A
+  projection's own variables and all values stay as they are; each id is
+  `fix_eval.` followed by the source id. Under these names the kernel reads
+  the rules as an ordinary program and not as its own fields.
+- The registry gets one entry (programs, production, no dependencies, in
+  JavaScript's command line view and locked set, as
+  `coinduction_prefix.v1.json` has it): 23 seeds, 18 of them in the command
+  line view. Both hosts' pinned registry hash changes; no other runtime code
+  changes. Three of the projections use a variable twice, so the program runs
+  through the structural bridge: `run_mu_structural` in Python and
+  `runAlgorithmWithBridge`, one step per call, in JavaScript. JavaScript's
+  `runStructural` refuses it, and it gets no `run_algorithm` authority.
+- New `test_fixpoint_evaluator_gate.py`: the file is the exact image of the
+  three verified seeds, computed from them. For five small programs the
+  evaluator goes through the kernel's own states (9, 30, 51, 21 and 30 of
+  them) and ends in the kernel's result, renamed, with the same states in
+  both hosts. It interprets a program of two of its own rules; a limit of five
+  steps ends without a result; without each of three rules the run ends on
+  another state; the five traces together apply all 28 projections; and
+  `runStructural` and `run_algorithm` refuse the program.
+  `test_execution_layer_truth_contract.py` gains one proof: the registered
+  program gives the kernel's result for the first program as a finite trace,
+  and without the image of `kernel.match_fail` it stalls earlier on another
+  state.
+- Counts and name lists change in `test_seed_counts.py`,
+  `test_seed_loading_parity.py` and `test_growth_caps.py` (one more test
+  module and one more core document). `test_done_projection_before_wrap`
+  keeps its comparison for every other seed, each done projection with each
+  wrap projection. For `fixpoint_evaluator.v1.json` alone, by its name, it
+  compares a done projection only with the wrap projections whose id has the
+  same part before the marker, those of its own machine, because this program
+  holds the kernel's, the matcher's and the substitution's rules one after the
+  other; the test of the exact image pins the whole order of the 28. A new test
+  beside it shows that the program's 28 ids pass under its name, that they are
+  objected to under the name of each of the 22 other seeds, and that a swap of
+  the matcher's pair or of the substitution's pair is objected to under its
+  name.
+- New `FixpointEvaluator.v0.md` states the program, its input, the entry
+  points, the evidence and the limits: finite step-relation evidence for these
+  programs, not a self-run with all 28 rules, not a fixed point and not
+  self-hosting. The foundation document and its test are unchanged.
+
 ### Mu continuation custody: a continuation stays inside the JS kernel module (local Phase B; native delivery pending)
 
 - On dev, `_stepKernelCore` and the runner from

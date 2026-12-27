@@ -1,0 +1,1114 @@
+{
+  "meta": {
+    "version": "1.0.0",
+    "name": "FIXPOINT_EVALUATOR",
+    "description": "RCX's evaluator as an ordinary Mu program: the rules of kernel.v1, match.v2 and subst.v2 in their order, with each field name of their table prefixed by q_.",
+    "doc": "mu/docs/core/FixpointEvaluator.v0.md",
+    "status": "production",
+    "execution_layer": "APPLICATION",
+    "invariants": [
+      "Projection n is the image of rule n of kernel.v1, match.v2 and subst.v2 taken in that order; its id is fix_eval. followed by the source id.",
+      "The image prefixes each of the 40 field names of the table (the names in the rules' patterns and bodies plus var, _type, head and tail) with q_; a rule's own variable records and all values stay as they are.",
+      "Three rules use a variable twice, so the program runs through the kernel with the structural bridge; it has no run_algorithm authority.",
+      "The tests give finite step-relation evidence for the programs they run; they do not show that the evaluator runs itself, closes a fixed point or that RCX hosts itself."
+    ]
+  },
+  "projections": [
+    {
+      "id": "fix_eval.kernel.wrap",
+      "pattern": {
+        "q__step": {
+          "var": "input"
+        },
+        "q__projs": {
+          "var": "projs"
+        }
+      },
+      "body": {
+        "q__mode": "kernel",
+        "q__phase": "try",
+        "q__input": {
+          "var": "input"
+        },
+        "q__remaining": {
+          "var": "projs"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.kernel.stall",
+      "pattern": {
+        "q__mode": "kernel",
+        "q__phase": "try",
+        "q__input": {
+          "var": "input"
+        },
+        "q__remaining": null
+      },
+      "body": {
+        "q__mode": "done",
+        "q__result": {
+          "var": "input"
+        },
+        "q__stall": true
+      }
+    },
+    {
+      "id": "fix_eval.kernel.try",
+      "pattern": {
+        "q__mode": "kernel",
+        "q__phase": "try",
+        "q__input": {
+          "var": "input"
+        },
+        "q__remaining": {
+          "q_head": {
+            "q_pattern": {
+              "var": "p"
+            },
+            "q_body": {
+              "var": "b"
+            }
+          },
+          "q_tail": {
+            "var": "rest"
+          }
+        }
+      },
+      "body": {
+        "q_match": {
+          "q_pattern": {
+            "var": "p"
+          },
+          "q_value": {
+            "var": "input"
+          }
+        },
+        "q__match_ctx": {
+          "q__input": {
+            "var": "input"
+          },
+          "q__body": {
+            "var": "b"
+          },
+          "q__remaining": {
+            "var": "rest"
+          }
+        }
+      }
+    },
+    {
+      "id": "fix_eval.kernel.match_success",
+      "pattern": {
+        "q__mode": "match_done",
+        "q__status": "success",
+        "q__bindings": {
+          "var": "bindings"
+        },
+        "q__match_ctx": {
+          "q__input": {
+            "var": "input"
+          },
+          "q__body": {
+            "var": "body"
+          },
+          "q__remaining": {
+            "var": "rest"
+          }
+        }
+      },
+      "body": {
+        "q_subst": {
+          "q_body": {
+            "var": "body"
+          },
+          "q_bindings": {
+            "var": "bindings"
+          }
+        },
+        "q__subst_ctx": {
+          "q__input": {
+            "var": "input"
+          },
+          "q__remaining": {
+            "var": "rest"
+          }
+        }
+      }
+    },
+    {
+      "id": "fix_eval.kernel.match_fail",
+      "pattern": {
+        "q__mode": "match_done",
+        "q__status": "no_match",
+        "q__match_ctx": {
+          "q__input": {
+            "var": "input"
+          },
+          "q__body": {
+            "var": "_"
+          },
+          "q__remaining": {
+            "var": "rest"
+          }
+        }
+      },
+      "body": {
+        "q__mode": "kernel",
+        "q__phase": "try",
+        "q__input": {
+          "var": "input"
+        },
+        "q__remaining": {
+          "var": "rest"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.kernel.subst_success",
+      "pattern": {
+        "q__mode": "subst_done",
+        "q__result": {
+          "var": "result"
+        },
+        "q__subst_ctx": {
+          "var": "_"
+        }
+      },
+      "body": {
+        "q__mode": "done",
+        "q__result": {
+          "var": "result"
+        },
+        "q__stall": false
+      }
+    },
+    {
+      "id": "fix_eval.kernel.unwrap",
+      "pattern": {
+        "q__mode": "done",
+        "q__result": {
+          "var": "result"
+        },
+        "q__stall": {
+          "var": "stall"
+        }
+      },
+      "body": {
+        "var": "result"
+      }
+    },
+    {
+      "id": "fix_eval.match.done",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": null,
+        "q_value_focus": null,
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": null,
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q__mode": "match_done",
+        "q__status": "success",
+        "q__bindings": {
+          "var": "b"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.sibling",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": null,
+        "q_value_focus": null,
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "q_head": {
+            "q_type": "pair",
+            "q_pattern_rest": {
+              "var": "pt"
+            },
+            "q_value_rest": {
+              "var": "vt"
+            }
+          },
+          "q_tail": {
+            "var": "rest"
+          }
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "var": "pt"
+        },
+        "q_value_focus": {
+          "var": "vt"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "var": "rest"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.equal",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "var": "same"
+        },
+        "q_value_focus": {
+          "var": "same"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "var": "s"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "match",
+        "q_pattern_focus": null,
+        "q_value_focus": null,
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "var": "s"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.var",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "q_var": {
+            "var": "name"
+          }
+        },
+        "q_value_focus": {
+          "var": "value"
+        },
+        "q_bindings": {
+          "var": "bindings"
+        },
+        "q_stack": {
+          "var": "stack"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "match",
+        "q_pattern_focus": null,
+        "q_value_focus": null,
+        "q_bindings": {
+          "q_name": {
+            "var": "name"
+          },
+          "q_value": {
+            "var": "value"
+          },
+          "q_rest": {
+            "var": "bindings"
+          }
+        },
+        "q_stack": {
+          "var": "stack"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.typed.descend",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "q__type": {
+            "var": "type"
+          },
+          "q_head": {
+            "var": "ph"
+          },
+          "q_tail": {
+            "var": "pt"
+          }
+        },
+        "q_value_focus": {
+          "q__type": {
+            "var": "type"
+          },
+          "q_head": {
+            "var": "vh"
+          },
+          "q_tail": {
+            "var": "vt"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "var": "s"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "var": "ph"
+        },
+        "q_value_focus": {
+          "var": "vh"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "q_head": {
+            "q_type": "pair",
+            "q_pattern_rest": {
+              "var": "pt"
+            },
+            "q_value_rest": {
+              "var": "vt"
+            }
+          },
+          "q_tail": {
+            "var": "s"
+          }
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.dict.descend",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "q_head": {
+            "var": "ph"
+          },
+          "q_tail": {
+            "var": "pt"
+          }
+        },
+        "q_value_focus": {
+          "q_head": {
+            "var": "vh"
+          },
+          "q_tail": {
+            "var": "vt"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "var": "s"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "var": "ph"
+        },
+        "q_value_focus": {
+          "var": "vh"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_stack": {
+          "q_head": {
+            "q_type": "pair",
+            "q_pattern_rest": {
+              "var": "pt"
+            },
+            "q_value_rest": {
+              "var": "vt"
+            }
+          },
+          "q_tail": {
+            "var": "s"
+          }
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.fail",
+      "pattern": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "var": "pf"
+        },
+        "q_value_focus": {
+          "var": "vf"
+        },
+        "q_bindings": {
+          "var": "_b"
+        },
+        "q_stack": {
+          "var": "_s"
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q__mode": "match_done",
+        "q__status": "no_match",
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.match.wrap",
+      "pattern": {
+        "q_match": {
+          "q_pattern": {
+            "var": "p"
+          },
+          "q_value": {
+            "var": "v"
+          }
+        },
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "match",
+        "q_pattern_focus": {
+          "var": "p"
+        },
+        "q_value_focus": {
+          "var": "v"
+        },
+        "q_bindings": null,
+        "q_stack": null,
+        "q__match_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.done",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "result"
+        },
+        "q_bindings": {
+          "var": "_b"
+        },
+        "q_context": null,
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q__mode": "subst_done",
+        "q__result": {
+          "var": "result"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.ascend",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "tail_result"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "tail_done",
+            "q_head_result": {
+              "var": "head_result"
+            }
+          },
+          "q_tail": {
+            "var": "outer"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "q_head": {
+            "var": "head_result"
+          },
+          "q_tail": {
+            "var": "tail_result"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "outer"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.sibling",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "head_result"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "head_done",
+            "q_tail": {
+              "var": "tail"
+            }
+          },
+          "q_tail": {
+            "var": "outer"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "var": "tail"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "tail_done",
+            "q_head_result": {
+              "var": "head_result"
+            }
+          },
+          "q_tail": {
+            "var": "outer"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.var",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "q_var": {
+            "var": "name"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "lookup",
+        "q_lookup_name": {
+          "var": "name"
+        },
+        "q_lookup_bindings": {
+          "var": "b"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.lookup.found",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "lookup",
+        "q_lookup_name": {
+          "var": "n"
+        },
+        "q_lookup_bindings": {
+          "q_name": {
+            "var": "n"
+          },
+          "q_value": {
+            "var": "v"
+          },
+          "q_rest": {
+            "var": "_rest"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "v"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.lookup.next",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "lookup",
+        "q_lookup_name": {
+          "var": "n"
+        },
+        "q_lookup_bindings": {
+          "q_name": {
+            "var": "_other"
+          },
+          "q_value": {
+            "var": "_v"
+          },
+          "q_rest": {
+            "var": "rest"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "lookup",
+        "q_lookup_name": {
+          "var": "n"
+        },
+        "q_lookup_bindings": {
+          "var": "rest"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.lookup.exhausted",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "lookup",
+        "q_lookup_name": {
+          "var": "n"
+        },
+        "q_lookup_bindings": null,
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "q__error": "unbound_variable",
+          "q__name": {
+            "var": "n"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.typed.descend",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "q__type": {
+            "var": "ty"
+          },
+          "q_head": {
+            "var": "h"
+          },
+          "q_tail": {
+            "var": "t"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "var": "h"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "typed_head_done",
+            "q__type": {
+              "var": "ty"
+            },
+            "q_tail": {
+              "var": "t"
+            }
+          },
+          "q_tail": {
+            "var": "c"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.typed.sibling",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "head_result"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "typed_head_done",
+            "q__type": {
+              "var": "ty"
+            },
+            "q_tail": {
+              "var": "tail"
+            }
+          },
+          "q_tail": {
+            "var": "outer"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "var": "tail"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "typed_tail_done",
+            "q__type": {
+              "var": "ty"
+            },
+            "q_head_result": {
+              "var": "head_result"
+            }
+          },
+          "q_tail": {
+            "var": "outer"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.typed.ascend",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "tail_result"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "typed_tail_done",
+            "q__type": {
+              "var": "ty"
+            },
+            "q_head_result": {
+              "var": "head_result"
+            }
+          },
+          "q_tail": {
+            "var": "outer"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "q__type": {
+            "var": "ty"
+          },
+          "q_head": {
+            "var": "head_result"
+          },
+          "q_tail": {
+            "var": "tail_result"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "outer"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.descend",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "q_head": {
+            "var": "h"
+          },
+          "q_tail": {
+            "var": "t"
+          }
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "var": "h"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "q_head": {
+            "q_type": "head_done",
+            "q_tail": {
+              "var": "t"
+            }
+          },
+          "q_tail": {
+            "var": "c"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.primitive",
+      "pattern": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "var": "val"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "result",
+        "q_focus": {
+          "var": "val"
+        },
+        "q_bindings": {
+          "var": "b"
+        },
+        "q_context": {
+          "var": "c"
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    },
+    {
+      "id": "fix_eval.subst.wrap",
+      "pattern": {
+        "q_subst": {
+          "q_body": {
+            "var": "body"
+          },
+          "q_bindings": {
+            "var": "bindings"
+          }
+        },
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      },
+      "body": {
+        "q_mode": "subst",
+        "q_phase": "traverse",
+        "q_focus": {
+          "var": "body"
+        },
+        "q_bindings": {
+          "var": "bindings"
+        },
+        "q_context": null,
+        "q__subst_ctx": {
+          "var": "ctx"
+        }
+      }
+    }
+  ]
+}

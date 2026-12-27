@@ -9,6 +9,9 @@ Proves that claimed execution layers are distinguishable via observer evidence:
 - Guarded prefixes: registered Mu projections produce finite kernel traces;
   removing the emission rule destroys that result, without implying L2 events
   or infinite Coinduction productivity.
+- Evaluator image: the registered evaluator program gives the kernel's own
+  result as a finite kernel trace; without the image of kernel.match_fail the
+  run ends earlier on another state, without implying self-hosting.
 """
 from __future__ import annotations
 
@@ -210,6 +213,67 @@ class TestGuardedPrefixExecutionLayer:
         record_property("control_domain_steps", control["steps"])
         # The result retains an open obligation: neither this trace nor its final
         # stall is engine observer evidence, bisimulation or infinite productivity.
+
+
+# ===========================================================================
+# Evaluator-image workload proof binding for execution_layer_truth
+# ===========================================================================
+
+class TestFixpointEvaluatorExecutionLayer:
+    """The registered evaluator image gives the kernel's result as a finite trace."""
+
+    @pytest.mark.l4_expensive
+    def test_registered_evaluator_gives_kernel_result_and_needs_its_fail_rule(self, record_property):
+        # SPEED_OK: real registered Mu execution plus a necessary-projection control.
+        from time import perf_counter
+
+        from rcx_pi.selfhost.step_mu import run_mu_structural
+        from tests.l4_gates.test_fixpoint_evaluator_gate import (
+            LIMIT, SEED_NAME, evaluator_input, kernel_result_image, trace_entries,
+        )
+
+        projections = load_verified_seed(get_seed_path(SEED_NAME), verify=True)["projections"]
+        initial = evaluator_input("P1")
+        expected = kernel_result_image("P1")
+        started = perf_counter()
+        # Default modes: the kernel with the structural bridge, domain validation, trace.
+        outcome = run_mu_structural(projections, initial, max_steps=LIMIT)
+        assert set(outcome) == {"result", "trace", "stall", "steps"}
+        assert outcome["stall"] is True
+        assert 0 < outcome["steps"] < LIMIT
+        assert outcome["result"] == expected
+
+        # Observe actual selected projections and their states, not engine events.
+        entries = trace_entries(outcome)
+        applied = [entry["projection"] for entry in entries
+                   if entry["projection"] is not None]
+        assert set(applied) <= {projection["id"] for projection in projections}
+        assert applied.count("fix_eval.kernel.match_fail") == 1
+        assert applied[-1] == "fix_eval.kernel.unwrap"
+        assert entries[-1]["stall"] is True
+        assert entries[-1]["state"] == expected
+        assert not any(entry.get("max_steps") for entry in entries)
+        assert all("event_name" not in entry for entry in entries)
+
+        # Same verified program and input with only the image of kernel.match_fail
+        # removed: the run comes to its own end on the state where that rule applied.
+        without_fail = [p for p in projections if p["id"] != "fix_eval.kernel.match_fail"]
+        assert len(without_fail) == len(projections) - 1
+        control = run_mu_structural(without_fail, initial, max_steps=LIMIT)
+        control_entries = trace_entries(control)
+        assert control["stall"] is True
+        assert 0 < control["steps"] < outcome["steps"] < LIMIT
+        assert not any(entry.get("max_steps") for entry in control_entries)
+        assert all(e["projection"] != "fix_eval.kernel.match_fail" for e in control_entries)
+        assert control["result"] != outcome["result"]
+        before_fail = [entry["state"] for entry in entries
+                       if entry["projection"] == "fix_eval.kernel.match_fail"]
+        assert control["result"] == before_fail[0]
+        record_property("kernel_elapsed_seconds", perf_counter() - started)
+        record_property("domain_steps", outcome["steps"])
+        record_property("control_domain_steps", control["steps"])
+        # Finite step-relation evidence only: the outer steps are still made by the
+        # host kernel; it is neither a self-run of all its rules nor self-hosting.
 
 
 # ===========================================================================
