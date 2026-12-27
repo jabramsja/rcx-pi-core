@@ -475,6 +475,44 @@
       "dependencies": [],
       "js_cli_registered": true,
       "js_core_locked": true
+    },
+    "fixpoint_evaluator.v1.json": {
+      "subdir": "programs",
+      "sha256": "4c01854a34329ab696dc891c742607358873915b5495ab38dfc2321045c56d7b",
+      "projection_ids": [
+        "fix_eval.kernel.wrap",
+        "fix_eval.kernel.stall",
+        "fix_eval.kernel.try",
+        "fix_eval.kernel.match_success",
+        "fix_eval.kernel.match_fail",
+        "fix_eval.kernel.subst_success",
+        "fix_eval.kernel.unwrap",
+        "fix_eval.match.done",
+        "fix_eval.match.sibling",
+        "fix_eval.match.equal",
+        "fix_eval.match.var",
+        "fix_eval.match.typed.descend",
+        "fix_eval.match.dict.descend",
+        "fix_eval.match.fail",
+        "fix_eval.match.wrap",
+        "fix_eval.subst.done",
+        "fix_eval.subst.ascend",
+        "fix_eval.subst.sibling",
+        "fix_eval.subst.var",
+        "fix_eval.subst.lookup.found",
+        "fix_eval.subst.lookup.next",
+        "fix_eval.subst.lookup.exhausted",
+        "fix_eval.subst.typed.descend",
+        "fix_eval.subst.typed.sibling",
+        "fix_eval.subst.typed.ascend",
+        "fix_eval.subst.descend",
+        "fix_eval.subst.primitive",
+        "fix_eval.subst.wrap"
+      ],
+      "status": "production",
+      "dependencies": [],
+      "js_cli_registered": true,
+      "js_core_locked": true
     }
   }
 }

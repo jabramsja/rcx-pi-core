@@ -52,7 +52,7 @@ See [`mu/docs/core/L3SubstrateArchitecture.v0.md`](mu/docs/core/L3SubstrateArchi
 **L4 current state:** full L4 completion remains in SINK, but bounded reduction work is active. VM cutover is ACTIVE. P7 Meta-Circular Reduction Chain complete (all 33 projections via Stage0 VM). The current autonomous execution order is tracked in `TASKS.md` under the active Codex queue; this file does not duplicate that queue. See architecture doc for full chain details.
 
 **Key facts (summary):**
-- 22 registered seeds; 17 in the JS CLI verification view, including the guarded finite-prefix program shared by Python and JavaScript
+- 23 registered seeds; 18 in the JS CLI verification view, including the guarded finite-prefix program and the evaluator image program shared by Python and JavaScript
 - 4 bootstrap primitives: eval_step, max_steps, stack_guard, projection_loader (mu_equal DEMOTED)
 - JS substrate: ~6,488 LOC core, 16 modules at `mu/host/js/`
 - Python substrate: ~8,430 LOC, ~7,525 tests
@@ -173,6 +173,16 @@ a semantic result. See [CoinductionPrefix.v0.md](mu/docs/core/CoinductionPrefix.
 and the [current implementation evidence](reports/control_plane/mu-coinduction-guarded-prefix-r10-2026-10-02_implementation_evidence.json)
 for actual local validation. Native review, measured indicators and landing
 remain pending; R9 and R8/PR1325 stay preserved under the existing production owner.
+
+**Evaluator as a Mu program (Phase B, 2026-12-27):** the registered
+`fixpoint_evaluator.v1.json` holds the image of the 28 rules of kernel.v1,
+match.v2 and subst.v2 with 40 field names prefixed by `q_`. On the unchanged
+kernels of both hosts it goes through the kernel's own states for five small
+programs, ends in the kernel's result, and interprets a program of two of its
+own rules. This is finite step-relation evidence; it is not self-hosting and
+closes none of the obligations of the foundation document. See
+[FixpointEvaluator.v0.md](mu/docs/core/FixpointEvaluator.v0.md). Native review
+and landing remain pending.
 
 ---
 

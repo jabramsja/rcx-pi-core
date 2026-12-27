@@ -12,6 +12,7 @@ The legacy seeds/ folder is deprecated.
 """
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,7 @@ MU_SEEDS = {
         "rcx_engine_state.v1.json",
         "rcx_engine_scheduler.v1.json",
         "coinduction_prefix.v1.json",
+        "fixpoint_evaluator.v1.json",
     ],
     "utilities": ["classify.v1.json", "eval.v1.json", "terminal_classify.v1.json", "evidence_walker.v1.json"],
     "bridge": ["bootstrap_structural.v1.json"],
@@ -74,6 +76,7 @@ EXPECTED_COUNTS = {
     "rcx_engine_state.v1.json": 9,  # explicit rcx engine state schema and fail-closed shape checks
     "rcx_engine_scheduler.v1.json": 22,  # operator scheduler ordering, freeze, and rejection semantics
     "coinduction_prefix.v1.json": 32,  # guarded finite demand, observation, rejection and resumable tail
+    "fixpoint_evaluator.v1.json": 28,  # q_-renamed image of kernel.v1 (7), match.v2 (8) and subst.v2 (13), in order
     # mu/bridge/
     "bootstrap_structural.v1.json": 5,  # non-linear pattern support
     # mu/utilities/ (structural displacement)
@@ -259,6 +262,35 @@ class TestSeedFilesExist:
         )
 
 
+# fixpoint_evaluator.v1.json holds the kernel's, the matcher's and the
+# substitution's rules one after the other. For this seed alone, by its name,
+# the order test compares a .done projection only with the .wrap projections
+# whose id has the same part before the marker: those of its own machine. The
+# test of its exact image pins the whole order of its 28 projections.
+ORDER_WITHIN_MACHINE_SEED = "fixpoint_evaluator.v1.json"
+
+
+def assert_done_before_wrap(seed_name: str, ids: list[str]) -> None:
+    """Done projection must come before wrap (specific before general)."""
+    # Find positions
+    done_positions = [i for i, id in enumerate(ids) if ".done" in id]
+    wrap_positions = [i for i, id in enumerate(ids) if ".wrap" in id]
+
+    if done_positions and wrap_positions:
+        # All done projections must come before wrap
+        for done_pos in done_positions:
+            for wrap_pos in wrap_positions:
+                if seed_name == ORDER_WITHIN_MACHINE_SEED and (
+                    ids[done_pos][:ids[done_pos].index(".done")]
+                    != ids[wrap_pos][:ids[wrap_pos].index(".wrap")]
+                ):
+                    continue  # a .wrap of another machine of this seed
+                assert done_pos < wrap_pos, (
+                    f"{seed_name}: .done projection at {done_pos} must come "
+                    f"before .wrap at {wrap_pos} (first-match-wins)"
+                )
+
+
 class TestProjectionOrder:
     """Verify projection order is security-critical (first-match-wins)."""
 
@@ -267,19 +299,44 @@ class TestProjectionOrder:
         """Done projection must come before wrap (specific before general)."""
         seed = load_seed(seed_name)
         ids = get_projection_ids(seed)
+        assert_done_before_wrap(seed_name, ids)
 
-        # Find positions
-        done_positions = [i for i, id in enumerate(ids) if ".done" in id]
-        wrap_positions = [i for i, id in enumerate(ids) if ".wrap" in id]
+    def test_order_within_machine_holds_for_the_evaluator_image_alone(self):
+        """The order test's exception is bound to fixpoint_evaluator.v1.json by name.
 
-        if done_positions and wrap_positions:
-            # All done projections must come before wrap
-            for done_pos in done_positions:
-                for wrap_pos in wrap_positions:
-                    assert done_pos < wrap_pos, (
-                        f"{seed_name}: .done projection at {done_pos} must come "
-                        f"before .wrap at {wrap_pos} (first-match-wins)"
-                    )
+        Its own 28 ids pass under its name and are objected to under the name
+        of each other seed; under its name a swap of the matcher's pair or of
+        the substitution's pair is objected to.
+        """
+        ids = get_projection_ids(load_seed(ORDER_WITHIN_MACHINE_SEED))
+        assert len(ids) == 28
+        assert_done_before_wrap(ORDER_WITHIN_MACHINE_SEED, ids)
+
+        # Every other seed keeps the comparison of each .done with each .wrap:
+        # there the matcher's .done is objected to behind the kernel's .wrap.
+        matcher_done = ids.index("fix_eval.match.done")
+        kernel_wrap = ids.index("fix_eval.kernel.wrap")
+        others = [name for name in ALL_SEEDS if name != ORDER_WITHIN_MACHINE_SEED]
+        assert len(others) == 22
+        for other in others:
+            objection = (
+                rf"^{re.escape(other)}: \.done projection at {matcher_done} must come "
+                rf"before \.wrap at {kernel_wrap} \(first-match-wins\)"
+            )
+            with pytest.raises(AssertionError, match=objection):
+                assert_done_before_wrap(other, ids)
+
+        for machine in ("fix_eval.match", "fix_eval.subst"):
+            done_pos, wrap_pos = ids.index(f"{machine}.done"), ids.index(f"{machine}.wrap")
+            swapped = list(ids)
+            swapped[done_pos], swapped[wrap_pos] = swapped[wrap_pos], swapped[done_pos]
+            # The .done now stands where its own .wrap stood, and the reverse.
+            objection = (
+                rf"^{re.escape(ORDER_WITHIN_MACHINE_SEED)}: \.done projection at {wrap_pos} "
+                rf"must come before \.wrap at {done_pos} \(first-match-wins\)"
+            )
+            with pytest.raises(AssertionError, match=objection):
+                assert_done_before_wrap(ORDER_WITHIN_MACHINE_SEED, swapped)
 
 
 # NOTE: Checksum verification tests are in tests/test_seed_integrity.py

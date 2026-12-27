@@ -25,7 +25,7 @@ from typing import Any
 SEED_REGISTRY_MANIFEST_NAME = "seed_registry_manifest.v1.json"
 SEED_REGISTRY_MANIFEST_SCHEMA = "rcx.seed_registry_manifest.v1"
 SEED_REGISTRY_MANIFEST_SHA256 = (
-    "365f2ea0ce4819c31fd8ae06a32f26c25c9395f21ee9f96d052e1c54e082afa5"
+    "913949b74a8489f8b1306f79501adca7fdc1314ec0d6fe45a9c71a2cf36fea19"
 )
 
 _MU_DIR = Path(__file__).resolve().parents[4]

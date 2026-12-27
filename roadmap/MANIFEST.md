@@ -100,6 +100,7 @@ These `mu/docs/core/` documents have DOC_STATUS TYPE = DESIGN_SPEC or IMPLEMENTA
 | [`mu/docs/core/EVAL_SEED.v0.md`](../mu/docs/core/EVAL_SEED.v0.md) | DESIGN_SPEC | Seed evaluation |
 | [`mu/docs/core/EngineNewFixContract.v0.md`](../mu/docs/core/EngineNewFixContract.v0.md) | IMPLEMENTATION | Engine fix contract |
 | [`mu/docs/core/EngineNewsStructural.v0.md`](../mu/docs/core/EngineNewsStructural.v0.md) | IMPLEMENTATION | Engine news (structural) |
+| [`mu/docs/core/FixpointEvaluator.v0.md`](../mu/docs/core/FixpointEvaluator.v0.md) | IMPLEMENTATION | The evaluator's renamed image run as a registered Mu program |
 | [`mu/docs/core/MetaCircularKernel.v0.md`](../mu/docs/core/MetaCircularKernel.v0.md) | IMPLEMENTATION | Meta-circular kernel |
 | [`mu/docs/core/MuDagAbiSpike.v0.md`](../mu/docs/core/MuDagAbiSpike.v0.md) | DESIGN_SPEC | DAG ABI spike |
 | [`mu/docs/core/ObserverEventContract.v0.md`](../mu/docs/core/ObserverEventContract.v0.md) | DESIGN_SPEC | Observer events |
