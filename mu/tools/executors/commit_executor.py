@@ -4961,11 +4961,75 @@ def _run_bot_remediation_staged_test_gate(
     return result
 
 
+RED_GATE_OUTPUT_LABEL = "red-gate-output"
+
+
+def _keep_red_gate_output(
+    continuation_path: Path | None,
+    failure: subprocess.CalledProcessError | subprocess.TimeoutExpired,
+    *,
+    log: Any,
+) -> Path | None:
+    """RED GATE OUTPUT: keep what a red or timed-out gate run wrote, in a file of its own.
+
+    The file is a text file beside the continuation record in the wave's bus,
+    named after the record and ending in ``.txt``, holding the run's whole
+    standard output and standard error (what it had written by then, for a
+    run that reached its time limit). It is written before the repeat is
+    decided, and the log names it. When it cannot be written the log says so
+    and nothing else changes; without a continuation record path nothing is
+    written. Returns the file's path, or None.
+    """
+    if continuation_path is None:
+        return None
+    emit = log if log is not None else (lambda _message: None)
+    if isinstance(failure, subprocess.TimeoutExpired):
+        run = f"local pre-push gate run that reached its time limit ({failure.timeout}s)"
+    else:
+        run = f"red local pre-push gate run (exit {failure.returncode})"
+
+    def _stream(part: Any) -> str:
+        # A run that reached its time limit carries the bytes read so far.
+        if isinstance(part, bytes):
+            return part.decode("utf-8", errors="replace")
+        return part if isinstance(part, str) else ""
+
+    command = failure.cmd if isinstance(failure.cmd, str) else shlex.join(str(arg) for arg in failure.cmd)
+    content = (
+        f"Output of a {run}\nCommand: {command}\n\n"
+        f"--- standard output ---\n{_stream(failure.stdout)}\n"
+        f"--- standard error ---\n{_stream(failure.stderr)}\n"
+    )
+    path: Path | None = None
+    try:
+        continuation_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        fd, name = tempfile.mkstemp(
+            dir=str(continuation_path.parent),
+            prefix=f"{continuation_path.stem}.{RED_GATE_OUTPUT_LABEL}.{stamp}.",
+            suffix=".txt",
+        )
+        path = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="") as handle:
+            handle.write(content)
+    except OSError as exc:
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        emit(f"No file was written for the output of a {run}: {exc}")
+        return None
+    emit(f"Kept the output of a {run} in {path}")
+    return path
+
+
 def _run_bot_remediation_pre_push_guard(
     repo_root: Path,
     *,
     log: Any = None,
     repeat: dict[str, Any] | None = None,
+    continuation_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run the local pre-push gate for the newly created remediation head.
 
@@ -4973,7 +5037,9 @@ def _run_bot_remediation_pre_push_guard(
     round's red gate run once more by the rule of Step 11's gate
     (:func:`_note_red_check_repeat`): each repair commit is a commit of its
     own, with at most one repeat. A timeout is never repeated; the second
-    run's outcome is the result.
+    run's outcome is the result. With ``continuation_path`` each red or
+    timed-out run keeps its output in a file beside that record, before the
+    repeat is decided (RED GATE OUTPUT, :func:`_keep_red_gate_output`).
     """
     pre_push_script = repo_root / "mu" / "tools" / "hooks" / "pre-push-fast"
     if not pre_push_script.exists():
@@ -4984,12 +5050,16 @@ def _run_bot_remediation_pre_push_guard(
         # invocation-owned role/pager override so the repository's own tests
         # resolve their temporary .agent_bus and default routing instead of the
         # live lane.
-        _run(
-            ["bash", str(pre_push_script)],
-            cwd=repo_root,
-            timeout=PRE_PUSH_FAST_TIMEOUT_S,
-            env=_commit_validation_env(),
-        )
+        try:
+            _run(
+                ["bash", str(pre_push_script)],
+                cwd=repo_root,
+                timeout=PRE_PUSH_FAST_TIMEOUT_S,
+                env=_commit_validation_env(),
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+            _keep_red_gate_output(continuation_path, failure, log=log)
+            raise
 
     try:
         try:
@@ -11207,8 +11277,27 @@ def _note_bot_review_answer(continuation_path: Path, answer: dict[str, Any]) -> 
 
 
 def _noted_bot_review_answer(continuation_path: Path, head_sha: str) -> dict[str, Any] | None:
-    """The answer an earlier start noted about ``head_sha``; a note about another commit says nothing."""
-    note = (_read_continuation_record(continuation_path) or {}).get(BOT_REVIEW_ANSWER_KEY)
+    """The answer an earlier start noted about ``head_sha``; a note about another commit says nothing.
+
+    A missing record, and one without a note about this commit, note nothing
+    (None). A record that exists and cannot be read, or holds no JSON
+    object, raises :class:`BotAnswerNoteError` (NOTED ANSWER): the look ends
+    there with the error for an answer that could not be noted, since the
+    note it may hold can say that there are findings.
+    """
+    try:
+        text = continuation_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, UnicodeError) as exc:
+        raise BotAnswerNoteError(f"the continuation record could not be read: {exc}") from exc
+    try:
+        saved = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise BotAnswerNoteError("the continuation record holds no JSON object") from exc
+    if not isinstance(saved, dict):
+        raise BotAnswerNoteError("the continuation record holds no JSON object")
+    note = saved.get(BOT_REVIEW_ANSWER_KEY)
     if (isinstance(note, dict) and set(note) == {"commit", "has_any_findings"}
             and note["commit"] == head_sha and type(note["has_any_findings"]) is bool):
         return {"commit": head_sha, "has_any_findings": note["has_any_findings"]}
@@ -11340,6 +11429,7 @@ def _await_bot_review_answer(
     request_review: Any,
     started_at: float,
     requested: bool = False,
+    seen_answer: dict[str, Any] | None = None,
     log: Any = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """BOT STATE look: the connector's answer about ``head_sha`` and the query to read findings from.
@@ -11357,10 +11447,13 @@ def _await_bot_review_answer(
     BOT_STATE_READ_DELAY_SECONDS after seeing it; a record that says running
     by then changes nothing. When the wait ends first, an answer an earlier
     start noted about this commit counts, with findings read from a query
-    made then; with neither, TimeoutError (dev's after-wait course). Either
-    way the answer is the last completed record about the head that the
-    look has seen (:func:`_follow_bot_review_answer`). A usage-limit notice
-    ends the look with ``(None, query)``: dev's course.
+    made then; with neither, TimeoutError (dev's after-wait course). With
+    ``seen_answer``, an answer about ``head_sha`` that this landing saw
+    before the look began (the repair round's, at the look after the repair
+    rounds: RUNNING REVIEW), that answer counts there instead, and no note
+    is read. Either way the answer is the last completed record about the
+    head that the look has seen (:func:`_follow_bot_review_answer`). A
+    usage-limit notice ends the look with ``(None, query)``: dev's course.
     """
     emit = log if log is not None else (lambda _message: None)
     deadline = started_at + BOT_STATE_WAIT_SECONDS
@@ -11393,17 +11486,25 @@ def _await_bot_review_answer(
             query_pr_state, answer=answer, head_sha=head_sha,
             continuation_path=continuation_path, retry_until=deadline, log=log,
         )
-    answer = _noted_bot_review_answer(continuation_path, head_sha)
-    if answer is None:
-        raise TimeoutError(
-            f"No completed {BOT_REVIEW_LOGIN} status record for {head_sha[:8]} "
-            f"within {BOT_STATE_WAIT_SECONDS}s and no answer noted for it"
+    if seen_answer is not None:
+        answer = seen_answer
+        emit(
+            f"No completed {BOT_REVIEW_LOGIN} status record for {head_sha[:8]} within "
+            f"{BOT_STATE_WAIT_SECONDS}s; the answer this landing saw about it before this "
+            f"look counts (has_any_findings={str(answer['has_any_findings']).lower()})"
         )
-    emit(
-        f"No completed {BOT_REVIEW_LOGIN} status record for {head_sha[:8]} within "
-        f"{BOT_STATE_WAIT_SECONDS}s; the answer noted for it counts "
-        f"(has_any_findings={str(answer['has_any_findings']).lower()})"
-    )
+    else:
+        answer = _noted_bot_review_answer(continuation_path, head_sha)
+        if answer is None:
+            raise TimeoutError(
+                f"No completed {BOT_REVIEW_LOGIN} status record for {head_sha[:8]} "
+                f"within {BOT_STATE_WAIT_SECONDS}s and no answer noted for it"
+            )
+        emit(
+            f"No completed {BOT_REVIEW_LOGIN} status record for {head_sha[:8]} within "
+            f"{BOT_STATE_WAIT_SECONDS}s; the answer noted for it counts "
+            f"(has_any_findings={str(answer['has_any_findings']).lower()})"
+        )
     return _follow_bot_review_answer(
         query_pr_state, answer=answer,
         pr_data=_bot_state_reading_query(query_pr_state, head_sha, retry_until=deadline, log=log),
@@ -11506,6 +11607,74 @@ def _bot_state_after_short_wait(
     )
 
 
+def _bot_state_head_review_running(
+    pr_data: dict[str, Any], head_sha: str, result: dict[str, Any],
+) -> bool:
+    """Whether the connector's governing record names ``head_sha`` as running."""
+    record = _bot_state_record(pr_data, result)
+    return bool(record and record.get("commit_sha") == head_sha and record.get("status") == "running")
+
+
+def _bot_state_running_review_answer(
+    query_pr_state: Any,
+    *,
+    pr_data: dict[str, Any],
+    head_sha: str,
+    result: dict[str, Any],
+    continuation_path: Path,
+    started_at: float,
+    seen_answer: dict[str, Any] | None = None,
+    log: Any = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """RUNNING REVIEW: the look after the repair rounds waits for a running review of the head.
+
+    ``pr_data`` is that look's checked query, which gave no answer about
+    ``head_sha``. When the connector's governing record names the head as
+    running, the completed record is waited for as at the other looks,
+    without a request, until ``started_at + BOT_STATE_WAIT_SECONDS``
+    (:func:`_await_bot_review_answer`): a completed record seen in that time
+    is the answer, with its findings read BOT_STATE_READ_DELAY_SECONDS later;
+    when none comes, an answer an earlier start noted about this commit
+    counts; without one the look goes on as on dev without an answer, from a
+    query made then, in which a completed record about the head is still the
+    answer.
+
+    ``seen_answer`` is the repair round's answer about ``head_sha``, when the
+    round has one: a review of the head that runs at this look, one asked
+    again for the same commit, is waited for all the same, and that answer
+    is the fallback. It counts when the window ends without a completed
+    record, with its findings read from a query made then, and when a
+    usage-limit notice ends the wait, read from the notice's query as dev,
+    which does not wait there, reads it from the look's query
+    (:func:`_follow_bot_review_answer`). A record naming another commit is
+    not waited for (nobody asked for a review of a commit that files a point
+    as a report): ``(seen_answer, pr_data)``, dev's course.
+    """
+    if not _bot_state_head_review_running(pr_data, head_sha, result):
+        return seen_answer, pr_data
+    emit = log if log is not None else (lambda _message: None)
+    try:
+        answer, pr_data = _await_bot_review_answer(
+            query_pr_state, pr_data=pr_data, head_sha=head_sha,
+            continuation_path=continuation_path, request_review=lambda: None,
+            started_at=started_at, requested=True, seen_answer=seen_answer, log=log,
+        )
+    except TimeoutError as exc:
+        emit(f"Step 15: {exc}; the look after the repair rounds goes on as on dev, from a query made now")
+        return _bot_state_late_answer(
+            query_pr_state, pr_data=query_pr_state(), head_sha=head_sha, result=result,
+            continuation_path=continuation_path, log=log,
+        )
+    if answer is None and seen_answer is not None:
+        # A usage-limit notice ended the wait: the round's answer stays.
+        return _follow_bot_review_answer(
+            query_pr_state, answer=seen_answer, pr_data=pr_data, head_sha=head_sha,
+            continuation_path=continuation_path,
+            retry_until=started_at + BOT_STATE_WAIT_SECONDS, log=log,
+        )
+    return answer, pr_data
+
+
 def _bot_findings_shown_for_head(pr_data: dict[str, Any], head_sha: str) -> bool:
     """Whether the query shows anything the connector found in ``head_sha``.
 
@@ -11536,12 +11705,23 @@ def _bot_findings_not_shown_response(
     pr_data: dict[str, Any],
     head_sha: str,
     *,
+    look_findings: list[dict[str, Any]],
     bot_findings: list[dict[str, Any]],
     result: dict[str, Any],
     pr_number: str,
 ) -> dict[str, Any] | None:
-    """Stop when the answer says findings but GitHub shows none of this head."""
-    if not answer or not answer["has_any_findings"] or _bot_findings_shown_for_head(pr_data, head_sha):
+    """Stop when the answer says findings but neither the look nor GitHub shows any.
+
+    ``look_findings`` are the findings of the look's own query: with such an
+    answer each open thread of a bot, whichever commit it was written on and
+    also when outdated, the connector's blocking review of the head and its
+    comment about it (OLDER POINT). When there are none, a thread (open or
+    closed) with a connector comment on the head lets the landing go on, as
+    does anything else :func:`_bot_findings_shown_for_head` counts; otherwise
+    the landing stops. ``bot_findings`` are the findings the response names.
+    """
+    if (not answer or not answer["has_any_findings"] or look_findings
+            or _bot_findings_shown_for_head(pr_data, head_sha)):
         return None
     return {
         "status": "bot_findings_pending", "step": "ensure_review_clear_and_merge",
@@ -11550,6 +11730,55 @@ def _bot_findings_not_shown_response(
         "errors": [
             f"{BOT_REVIEW_LOGIN} reports findings in {head_sha[:8]} that GitHub "
             "does not show; nothing it found in this commit can be repaired yet"
+        ],
+    }
+
+
+def _bot_findings_answer_not_shown(
+    answer: dict[str, Any] | None, pr_data: dict[str, Any], head_sha: str,
+) -> bool:
+    """OLDER POINT: the answer about ``head_sha`` says findings, and GitHub shows nothing of that commit.
+
+    What the connector means may then not be visible yet (an older point it
+    holds to be valid, or one not shown so far).
+    """
+    return bool(answer and answer["has_any_findings"]
+                and not _bot_findings_shown_for_head(pr_data, head_sha))
+
+
+def _unshown_bot_findings_no_edit_response(
+    findings: list[dict[str, Any]],
+    *,
+    head_sha: str,
+    round_num: int,
+    result: dict[str, Any],
+    pr_number: str,
+    log: Any,
+) -> dict[str, Any]:
+    """OLDER POINT: a repair round without an edit files nothing on such a head.
+
+    The connector's answer about ``head_sha`` says findings while GitHub
+    shows nothing it wrote on that commit (:func:`_bot_findings_answer_not_shown`),
+    so no point is filed as a report while an older one may be what it means:
+    the landing stops as on dev for a P1 point, naming the findings the round
+    was given. A run of the agent that ends with an error is a round without
+    an edit as well.
+    """
+    log(
+        f"Step 15: no edit in round {round_num} — {BOT_REVIEW_LOGIN} reports findings in "
+        f"{head_sha[:8]} that GitHub does not show; {len(findings)} finding(s) not filed, "
+        "routing to recovery agent"
+    )
+    return {
+        "status": "bot_findings_pending",
+        "bot_findings": findings,
+        "p1_unresolved": True,
+        "pr_number": pr_number,
+        "steps_completed": result["steps_completed"],
+        "remediation_rounds_attempted": round_num,
+        "errors": [
+            f"{BOT_REVIEW_LOGIN} reports findings in {head_sha[:8]} that GitHub does not "
+            f"show, and remediation round {round_num} made no edit; no finding is filed"
         ],
     }
 
@@ -11634,8 +11863,18 @@ def _extract_review_findings(
     result: dict[str, Any],
     pr_number: str,
     classify_quota: bool = False,
+    answer_has_findings: bool = False,
 ) -> dict[str, Any]:
     """Extract bot review findings from PR data.
+
+    ``answer_has_findings`` (OLDER POINT) says that the connector's answer
+    about the head (BOT STATE) has findings. Each open thread whose latest
+    comment is a bot's is then a finding, whichever commit it was written
+    on, and also when GitHub calls it outdated; the bot counts an older point
+    that it holds to be valid, and its record does not say which point it
+    means. Without such an answer an outdated thread is no finding, as
+    before. Each finding keeps its whole text (WHOLE TEXT); what is decided
+    by a finding's P-level reads only its first 500 characters.
 
     Returns dict with 'outcome' key:
       'clean'        — no findings, safe to merge
@@ -11695,7 +11934,7 @@ def _extract_review_findings(
         elif is_bot and commit_oid == head_sha and _is_blocking_connector_review_body(body):
             bot_review_findings.append({
                 "author": author,
-                "body": body[:500],
+                "body": body,
                 "path": "", "line": None,
             })
         if not is_bot and state == "CHANGES_REQUESTED":
@@ -11731,13 +11970,14 @@ def _extract_review_findings(
                 "steps_completed": result["steps_completed"],
                 "pr_number": pr_number}}
         # An outdated anchor does not resolve a finding. Local quota approval
-        # cannot clear an unresolved thread, even when its location has moved.
-        if thread.get("isOutdated") and not classify_quota:
+        # cannot clear an unresolved thread, even when its location has moved;
+        # nor can it when the connector's answer about the head has findings
+        # (OLDER POINT). GitHub gives an outdated comment no line.
+        if thread.get("isOutdated") and not classify_quota and not answer_has_findings:
             continue
         finding = {
             "author": author,
-            "body": (latest_comment.get("body", "") if classify_quota
-                     else latest_comment.get("body", "")[:500]),
+            "body": latest_comment.get("body", ""),
             "path": latest_comment.get("path", ""),
             "line": latest_comment.get("line"),
         }
@@ -11749,7 +11989,7 @@ def _extract_review_findings(
     if not classify_quota and issue_comment_outcome is not None and issue_comment_outcome["kind"] == "other":
         bot_findings.append({
             "author": issue_comment_outcome["author"],
-            "body": issue_comment_outcome["body"][:500],
+            "body": issue_comment_outcome["body"],
             "path": "", "line": None,
         })
     if classify_quota:
@@ -14934,7 +15174,9 @@ def _run_pre_push_gate(
 
     The gate stops at its first red part, so a red test run in its output is
     its only red part. A timeout is never repeated. The second run's outcome
-    (pass, failure or timeout) is the gate's result.
+    (pass, failure or timeout) is the gate's result. Each red or timed-out
+    run keeps its output in a file beside the continuation record, before
+    the repeat is decided (RED GATE OUTPUT, :func:`_keep_red_gate_output`).
     """
 
     def _gate() -> None:
@@ -14942,12 +15184,16 @@ def _run_pre_push_gate(
         # invocation-owned role/pager override so the repository's own tests
         # resolve their temporary .agent_bus and default routing instead of the
         # live pipeline lane.
-        _run(
-            ["bash", str(pre_push_script)],
-            cwd=repo_root,
-            timeout=PRE_PUSH_FAST_TIMEOUT_S,
-            env=_commit_validation_env(),
-        )
+        try:
+            _run(
+                ["bash", str(pre_push_script)],
+                cwd=repo_root,
+                timeout=PRE_PUSH_FAST_TIMEOUT_S,
+                env=_commit_validation_env(),
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+            _keep_red_gate_output(continuation_path, failure, log=log)
+            raise
 
     try:
         _gate()
@@ -15575,7 +15821,8 @@ def _write_auto_deferred_bot_findings_report(
         body = finding.get("body", "")
         path = finding.get("path", "unknown")
         lines.append(f"## Finding {i}: `{path}`\n\n")
-        lines.append(f"{body[:500]}\n\n")
+        # WHOLE TEXT: what the bot asks for stands mostly at the end.
+        lines.append(f"{body}\n\n")
     report_path.write_text("".join(lines), encoding="utf-8")
     log(f"Step 15: deferred report written to {report_name}")
     return report_path
@@ -15761,6 +16008,7 @@ def _auto_defer_bot_findings(
         pre_push_guard = _run_bot_remediation_pre_push_guard(
             repo_root,
             log=log,
+            continuation_path=continuation_path,
         )
         if not pre_push_guard["passed"]:
             gate_errors = list(pre_push_guard.get("errors") or [])
@@ -15876,10 +16124,12 @@ def _classify_and_auto_defer_unremediated_bot_findings(
     """
     # Check if any finding is P0 or P1 (blocking) — these with no
     # adapter fix must still fail-close.  Only P2+ get auto-deferred.
+    # WHOLE TEXT: a finding keeps its whole text, but its P-level is read
+    # from its first 500 characters, as before.
     blocking_findings = [
         f for f in current_findings
         if any(
-            sev in f.get("body", "") or sev in f.get("severity", "")
+            sev in f.get("body", "")[:500] or sev in f.get("severity", "")
             for sev in ("P0", "P1")
         )
     ]
@@ -15946,6 +16196,7 @@ def _attempt_bot_finding_remediation(
     result: dict[str, Any],
     log: Any,
     repair_ledger: dict[str, Any] | None = None,
+    findings_not_shown_on_head: bool = False,
 ) -> dict[str, Any] | None:
     """Attempt to fix bot findings via bridge adapter.
 
@@ -15965,6 +16216,15 @@ def _attempt_bot_finding_remediation(
     run) records the findings each round was given, the agent's per-finding
     answer, the heads pushed after a repair and the connector's last answer,
     so that a repaired thread can count as settled (REPAIRED THREAD).
+
+    ``findings_not_shown_on_head`` (OLDER POINT) says that the first look's
+    answer about ``head_sha`` has findings while GitHub shows nothing the
+    connector wrote on that commit; each round's look says it anew for its
+    own head (:func:`_bot_findings_answer_not_shown`). A round on such a head
+    may repair, but a round without an edit, an agent run that ends with an
+    error included, files nothing and stops the landing
+    (:func:`_unshown_bot_findings_no_edit_response`); otherwise dev's rule
+    for a round without an edit stands.
 
     Returns None on success (caller proceeds to merge).
     Returns a response dict on failure (bot_findings_pending or error).
@@ -16008,6 +16268,7 @@ def _attempt_bot_finding_remediation(
 
     current_findings = bot_findings
     current_head = head_sha
+    not_shown_on_head = findings_not_shown_on_head
 
     for round_num in range(1, BOT_REMEDIATION_MAX_ROUNDS + 1):
         log(f"Step 15: bot-finding remediation round {round_num}/{BOT_REMEDIATION_MAX_ROUNDS}")
@@ -16073,6 +16334,13 @@ def _attempt_bot_finding_remediation(
             # into that commit. This restores the helper's clean-worktree
             # precondition.
             _discard_failed_adapter_partial_changes(repo_root, log=log)
+            if not_shown_on_head:
+                # OLDER POINT: nothing is filed while GitHub shows nothing
+                # the connector wrote on the head.
+                return _unshown_bot_findings_no_edit_response(
+                    current_findings, head_sha=current_head, round_num=round_num,
+                    result=result, pr_number=pr_number, log=log,
+                )
             return _classify_and_auto_defer_unremediated_bot_findings(
                 current_findings,
                 round_num=round_num,
@@ -16105,6 +16373,13 @@ def _attempt_bot_finding_remediation(
             # SAME helper the adapter-error/timeout path uses): P0/P1 OR
             # critical-path findings route to recovery; all-deferrable
             # (P2+/non-critical) findings auto-defer and the commit proceeds.
+            # OLDER POINT: nothing is filed while GitHub shows nothing the
+            # connector wrote on the head.
+            if not_shown_on_head:
+                return _unshown_bot_findings_no_edit_response(
+                    current_findings, head_sha=current_head, round_num=round_num,
+                    result=result, pr_number=pr_number, log=log,
+                )
             return _classify_and_auto_defer_unremediated_bot_findings(
                 current_findings,
                 round_num=round_num,
@@ -16277,6 +16552,7 @@ def _attempt_bot_finding_remediation(
                 repo_root,
                 log=log,
                 repeat={"base_branch": base_branch, "continuation_path": continuation_path},
+                continuation_path=continuation_path,
             )
             if not pre_push_guard["passed"]:
                 gate_errors = list(pre_push_guard.get("errors") or [])
@@ -16695,20 +16971,25 @@ def _attempt_bot_finding_remediation(
                 "review_wait_failure_class": type(exc).__name__,
             }
 
-        # Re-check findings
+        # Re-check findings: this look's own query decides (OLDER POINT);
+        # what the round was given is no finding of it, though a stop below
+        # names it as before.
         findings_result = _extract_review_findings(
             pr_data, current_head, result=result, pr_number=pr_number,
+            answer_has_findings=bool(bot_answer and bot_answer["has_any_findings"]),
         )
         if findings_result["outcome"] == "error":
             return findings_result["response"]
         not_shown = _bot_findings_not_shown_response(
             bot_answer, pr_data, current_head,
+            look_findings=findings_result.get("bot_findings") or [],
             bot_findings=findings_result.get("bot_findings") or current_findings,
             result=result, pr_number=pr_number,
         )
         if not_shown is not None:
             not_shown["remediation_rounds_attempted"] = round_num
             return not_shown
+        not_shown_on_head = _bot_findings_answer_not_shown(bot_answer, pr_data, current_head)
         if repair_ledger is not None:
             repair_ledger["answer"] = bot_answer
             try:
@@ -20044,16 +20325,25 @@ def _run_post_commit_pipeline_impl(
     findings_result = _extract_review_findings(
         pr_data, head_sha_before_merge, result=result, pr_number=pr_number,
         classify_quota=retain_quota_findings,
+        answer_has_findings=bool(bot_answer and bot_answer["has_any_findings"]),
     )
     if findings_result["outcome"] == "error":
         return findings_result["response"]
     not_shown = _bot_findings_not_shown_response(
         bot_answer, pr_data, head_sha_before_merge,
+        # The rules after a usage-limit notice stay as they were: there the
+        # look's own findings do not decide this stop.
+        look_findings=([] if retain_quota_findings
+                       else list(findings_result.get("bot_findings") or [])),
         bot_findings=list(findings_result.get("bot_findings") or []),
         result=result, pr_number=pr_number,
     )
     if not_shown is not None:
         return not_shown
+    # OLDER POINT: the answer says findings while GitHub shows nothing the
+    # connector wrote on the head; a repair round on it files nothing.
+    findings_not_shown_on_head = _bot_findings_answer_not_shown(
+        bot_answer, pr_data, head_sha_before_merge)
 
     # Inject sweep findings from prior merged PRs (merge_pr.sh --sweep writes
     # .agent_bus/meta/sweep_findings.json with unresolved bot finding content).
@@ -20071,8 +20361,7 @@ def _run_post_commit_pipeline_impl(
                     existing.append({
                         "author": "chatgpt-codex-connector[bot]",
                         "path": sf.get("path", ""),
-                        "body": (sf.get("body", "") if retain_quota_findings
-                                 else sf.get("body", "")[:500]),
+                        "body": sf.get("body", ""),
                         "source": f"sweep-pr-{sf.get('pr', '?')}",
                     })
                 findings_result["bot_findings"] = existing
@@ -20153,10 +20442,19 @@ def _run_post_commit_pipeline_impl(
             result=result,
             log=log,
             repair_ledger=repair_ledger,
+            findings_not_shown_on_head=findings_not_shown_on_head,
         )
         if remediation_response is not None:
             return remediation_response
         try:
+            # RUNNING REVIEW: this look's 15 minutes count from here.
+            remaining_look_started = time.time()
+
+            def query_remaining_look() -> dict[str, Any]:
+                return _query_pr_review_state(
+                    repo_root, repo_owner=repo_owner,
+                    repo_name=repo_name, pr_number=pr_number)
+
             head_sha_before_merge, pr_data = _refresh_pr_head_after_executor_update(
                 repo_root,
                 repo_owner=repo_owner,
@@ -20171,39 +20469,59 @@ def _run_post_commit_pipeline_impl(
             # step; a clean extraction is no exception.
             _assert_complete_review_evidence(pr_data, require_page_info=False)
             # BOT STATE: the answer is the last completed record about the head
-            # that this landing has seen. When the repair round's answer is
-            # about this head, this query is read as a reading query of the
-            # round's look: a completed record in it with another answer takes
-            # the round's answer's place, and its findings are read from a
-            # query made BOT_STATE_READ_DELAY_SECONDS later. Without an answer
-            # about this head, a completed record about it first seen here is
-            # the answer (_bot_state_late_answer).
+            # that this landing has seen. RUNNING REVIEW: a record that names
+            # this head as running is waited for, as at the other looks,
+            # within this look's window and without a request
+            # (_bot_state_running_review_answer); also when the repair round's
+            # answer is about this head (a review of the same commit asked
+            # again), and that answer is then the fallback. Otherwise, when
+            # the round's answer is about this head, this query is read as a
+            # reading query of the round's look: a completed record in it with
+            # another answer takes the round's answer's place, and its
+            # findings are read from a query made BOT_STATE_READ_DELAY_SECONDS
+            # later. Without an answer about this head, a completed record
+            # about it first seen here is the answer (_bot_state_late_answer).
             final_answer = repair_ledger["answer"]
             if isinstance(final_answer, dict) and final_answer.get("commit") == head_sha_before_merge:
-                final_answer, pr_data = _follow_bot_review_answer(
-                    lambda: _query_pr_review_state(
-                        repo_root, repo_owner=repo_owner,
-                        repo_name=repo_name, pr_number=pr_number),
-                    answer=final_answer, pr_data=pr_data, head_sha=head_sha_before_merge,
-                    continuation_path=continuation_path, log=log,
-                )
+                if _bot_state_head_review_running(pr_data, head_sha_before_merge, result):
+                    final_answer, pr_data = _bot_state_running_review_answer(
+                        query_remaining_look,
+                        pr_data=pr_data, head_sha=head_sha_before_merge, result=result,
+                        continuation_path=continuation_path,
+                        started_at=remaining_look_started, seen_answer=final_answer, log=log,
+                    )
+                else:
+                    final_answer, pr_data = _follow_bot_review_answer(
+                        query_remaining_look,
+                        answer=final_answer, pr_data=pr_data, head_sha=head_sha_before_merge,
+                        continuation_path=continuation_path, log=log,
+                    )
                 repair_ledger["answer"] = final_answer
             else:
                 final_answer, pr_data = _bot_state_late_answer(
-                    lambda: _query_pr_review_state(
-                        repo_root, repo_owner=repo_owner,
-                        repo_name=repo_name, pr_number=pr_number),
+                    query_remaining_look,
                     pr_data=pr_data, head_sha=head_sha_before_merge, result=result,
                     continuation_path=continuation_path, log=log,
                 )
+                if final_answer is None:
+                    final_answer, pr_data = _bot_state_running_review_answer(
+                        query_remaining_look,
+                        pr_data=pr_data, head_sha=head_sha_before_merge, result=result,
+                        continuation_path=continuation_path,
+                        started_at=remaining_look_started, log=log,
+                    )
                 if final_answer is not None:
                     repair_ledger["answer"] = final_answer
+            # OLDER POINT: with an answer of findings about the head, each open
+            # thread of the bot is a finding of this look, also an outdated one.
             remaining = _extract_review_findings(
-                pr_data, head_sha_before_merge, result=result, pr_number=pr_number)
+                pr_data, head_sha_before_merge, result=result, pr_number=pr_number,
+                answer_has_findings=bool(final_answer and final_answer["has_any_findings"]))
             if remaining["outcome"] == "error":
                 return remaining["response"]
             not_shown = _bot_findings_not_shown_response(
                 final_answer, pr_data, head_sha_before_merge,
+                look_findings=list(remaining.get("bot_findings") or []),
                 bot_findings=list(remaining.get("bot_findings") or []),
                 result=result, pr_number=pr_number,
             )

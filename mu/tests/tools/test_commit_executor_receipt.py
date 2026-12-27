@@ -9668,7 +9668,7 @@ class TestBotRemediationValidation:
             reset_step_inputs.append(list(steps_completed))
             return real_reset_steps(steps_completed)
 
-        def capture_guard(repo_root, *, log=None):
+        def capture_guard(repo_root, *, log=None, continuation_path=None):
             head = real_subprocess_run(
                 ["git", "rev-parse", "HEAD"],
                 cwd=repo_root,
@@ -9678,7 +9678,7 @@ class TestBotRemediationValidation:
             ).stdout.strip()
             guard_heads.append(head)
             events.append("guard_enter")
-            guard_result = real_guard(repo_root, log=log)
+            guard_result = real_guard(repo_root, log=log, continuation_path=continuation_path)
             events.append(
                 "guard_passed" if guard_result["passed"] else "guard_failed"
             )
@@ -11615,7 +11615,9 @@ _BOM = chr(0xFEFF)
 _ESC = chr(27)
 
 # Stand-in gate: plays one planned outcome per run and records, for each run,
-# the repeat notes the continuation record holds when the run starts.
+# the repeat notes the continuation record holds when the run starts, and the
+# files of kept red-run output beside it then (RED GATE OUTPUT). A planned
+# ``stderr`` goes to its standard error.
 _GATE_STANDIN = r'''
 import json
 import pathlib
@@ -11633,10 +11635,13 @@ try:
 except (OSError, ValueError):
     saved = None
 notes = saved.get("red_check_repeats") if isinstance(saved, dict) else None
+kept = sorted(path.name for path in record.parent.glob(record.stem + ".red-gate-output.*.txt"))
 with runs.open("a") as handle:
-    handle.write(json.dumps({"run": number + 1, "notes": notes}) + "\n")
+    handle.write(json.dumps({"run": number + 1, "notes": notes, "kept": kept}) + "\n")
 sys.stdout.buffer.write(step.get("output", "").encode("utf-8"))
 sys.stdout.flush()
+sys.stderr.buffer.write(step.get("stderr", "").encode("utf-8"))
+sys.stderr.flush()
 if step.get("corrupt_record"):
     record.write_text("{not json")
 time.sleep(step.get("sleep", 0))
@@ -12575,6 +12580,193 @@ class TestRepairRoundRedCheckRepeatsOnce:
             assert outcome["step"] == "wait_ci"
             assert outcome["ci_failures"][0]["details_url"] == _job_link(_REPEAT_RUN, "222")
             assert case.gh_calls().count(["run", "rerun", _REPEAT_RUN, "--failed"]) == 1
+
+
+# ── Red gate output: each red run of the local gate keeps what it wrote ──────
+#
+# RED GATE OUTPUT: each run of the local pre-push gate that is red or reaches
+# its time limit leaves its standard output and standard error in a text file
+# of its own beside the continuation record in the wave's bus, written before
+# the repeat is decided and named in the log. The outcome, the note of a
+# repeat and the rule of the repeat stay as before.
+
+
+def _kept_outputs(record: Path) -> list[Path]:
+    """The files of kept red-run output beside the continuation record ``record``."""
+    return sorted(record.parent.glob(f"{record.stem}.red-gate-output.*.txt"))
+
+
+def _kept_line(logs: list[str], run: str, path: Path) -> int:
+    """Index of the log line that names the file keeping the output of ``run``."""
+    return logs.index(f"Kept the output of a {run} in {path}")
+
+
+_RED_RUN = "red local pre-push gate run (exit 1)"
+
+
+class TestRedGateOutputIsKept:
+    """RED GATE OUTPUT: a red or timed-out run of the local gate keeps its output in a file."""
+
+    def test_red_then_green_keeps_the_first_runs_whole_output_before_the_repeat(self, repeat_case):
+        head = repeat_case.git("rev-parse", "HEAD")
+        red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS,
+                        stderr="the gate's own warning on its standard error\n")
+        repeat_case.gate(red, _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        # The repeat ran and was green, as before.
+        assert outcome["step"] == "git_push", outcome
+        note = {"check": "pre_push", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}
+        runs = repeat_case.gate_runs()
+        assert [run["notes"] for run in runs] == [None, [note]]
+        # One file, there when the second run began, with both whole streams.
+        [kept] = _kept_outputs(repeat_case.record)
+        assert [run["kept"] for run in runs] == [[], [kept.name]]
+        text = kept.read_text(encoding="utf-8")
+        assert f"--- standard output ---\n{red['output']}" in text
+        assert f"--- standard error ---\n{red['stderr']}" in text
+        # The log names it before the repeat is decided.
+        repeat_line = next(index for index, message in enumerate(repeat_case.logs)
+                           if "Repeating the red local pre-push gate once" in message)
+        assert _kept_line(repeat_case.logs, _RED_RUN, kept) < repeat_line
+
+    def test_red_twice_keeps_a_file_for_each_run(self, repeat_case):
+        second = "FAILED tests/tools/test_unchanged.py::test_unchanged - AssertionError: second run"
+        first_red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS, stderr="first run's stderr\n")
+        second_red = _red_gate(second, counts="1 failed, 7 passed in 0.43s", stderr="second run's stderr\n")
+        repeat_case.gate(first_red, second_red, _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        # The second run's outcome is the result, with the error text as before
+        # (the standard error first, when there is one).
+        assert outcome["step"] == "run_pre_push_script"
+        assert outcome["errors"] == ["pre-push-fast failed: second run's stderr"]
+        runs = repeat_case.gate_runs()
+        assert len(runs) == 2
+        kept = _kept_outputs(repeat_case.record)
+        assert len(kept) == 2
+        [first_name] = runs[1]["kept"]
+        [first] = [path for path in kept if path.name == first_name]
+        [later] = [path for path in kept if path.name != first_name]
+        first_text, later_text = first.read_text(encoding="utf-8"), later.read_text(encoding="utf-8")
+        assert first_red["output"] in first_text and first_red["stderr"] in first_text
+        assert second_red["output"] in later_text and second_red["stderr"] in later_text
+        assert "AssertionError: second run" not in first_text
+        _kept_line(repeat_case.logs, _RED_RUN, first)
+        _kept_line(repeat_case.logs, _RED_RUN, later)
+
+    def test_red_run_not_repeated_keeps_one_file_and_a_later_start_another(self, repeat_case):
+        changed = "FAILED tests/tools/test_changed.py::test_changed - AssertionError: x"
+        red = _red_gate(changed, counts=_RED_ONCE_COUNTS, stderr="not repeated\n")
+        repeat_case.gate(red, red)
+
+        first = repeat_case.run()
+
+        assert first["step"] == "run_pre_push_script"
+        assert len(repeat_case.gate_runs()) == 1
+        assert any("Red local pre-push gate not repeated" in message for message in repeat_case.logs)
+        [kept] = _kept_outputs(repeat_case.record)
+        assert red["output"] in kept.read_text(encoding="utf-8")
+
+        restarted = repeat_case.run()
+
+        assert restarted["step"] == "run_pre_push_script"
+        runs = repeat_case.gate_runs()
+        assert [run["kept"] for run in runs] == [[], [kept.name]]
+        both = _kept_outputs(repeat_case.record)
+        assert len(both) == 2 and kept in both
+        [later] = [path for path in both if path != kept]
+        assert red["output"] in later.read_text(encoding="utf-8")
+
+    def test_run_reaching_its_time_limit_keeps_what_it_had_written(self, repeat_case, monkeypatch):
+        monkeypatch.setattr(commit_mod, "PRE_PUSH_FAST_TIMEOUT_S", 4)
+        red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS,
+                        stderr="written before the time limit\n", sleep=60)
+        repeat_case.gate(red, _GREEN_GATE)
+
+        outcome = repeat_case.run()
+
+        # Never repeated, and dev's error, as before.
+        assert outcome["step"] == "run_pre_push_script"
+        assert outcome["errors"] == ["pre-push-fast timed out"]
+        assert len(repeat_case.gate_runs()) == 1
+        assert repeat_case.notes() is None
+        [kept] = _kept_outputs(repeat_case.record)
+        text = kept.read_text(encoding="utf-8")
+        assert red["output"] in text and red["stderr"] in text
+        _kept_line(repeat_case.logs, "local pre-push gate run that reached its time limit (4s)", kept)
+
+    def test_repair_round_gate_red_then_green_keeps_one_file(self, repair_case):
+        case = repair_case.case
+        red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS, stderr="repair round's stderr\n")
+        case.gate(red, _GREEN_GATE)
+        case.ci(_ci_scenario(repair_case.pushed_ref, checks=_green_required_checks()))
+
+        with pytest.raises(_ReachedReviewLook):
+            repair_case.run()
+
+        repair = case.git("rev-parse", "HEAD")
+        assert repair_case.pushed() == repair  # the round went on, as before
+        [kept] = _kept_outputs(case.record)
+        assert [run["kept"] for run in case.gate_runs()] == [[], [kept.name]]
+        text = kept.read_text(encoding="utf-8")
+        assert red["output"] in text and red["stderr"] in text
+        repeat_line = next(index for index, message in enumerate(case.logs)
+                           if "Repeating the red local pre-push gate once" in message)
+        assert _kept_line(case.logs, _RED_RUN, kept) < repeat_line
+
+    def test_report_commit_gate_red_keeps_one_file(self, repeat_case, tmp_path, monkeypatch):
+        monkeypatch.setattr(commit_mod, "_mint_bot_remediation_receipt",
+                            lambda **_k: tmp_path / "bot_receipt.json")
+        red = _red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS, stderr="report commit's stderr\n")
+        repeat_case.gate(red, _GREEN_GATE)
+        head = repeat_case.git("rev-parse", "HEAD")
+        repeat_case.write_record(_REPAIR_STEPS, head)
+        result = {"commit_sha": head, "receipt_decision": "COMMIT_GO", "handoff_sha": "a" * 64,
+                  "steps_completed": list(_REPAIR_STEPS), "pr_number": _REPEAT_PR}
+        finding = {"author": commit_mod.BOT_REVIEW_LOGIN, "path": _REPAIR_PATH, "line": 1,
+                   "body": "**P2** widget.py could name its value"}
+
+        outcome = commit_mod._auto_defer_bot_findings(  # ANTICHEAT_OK: drive the real report commit and its gate; only the gate is a stand-in.
+            repeat_case.repo, [finding], _REPEAT_WAVE, _REPEAT_PR, "acme", "widgets",
+            repeat_case.logs.append, round_num=1, target_branch=_REPEAT_BRANCH,
+            continuation_path=repeat_case.record, result=result)
+
+        # The report commit's gate is red, as before: nothing is pushed.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["bot_remediation_pre_push"]["passed"] is False
+        assert len(repeat_case.gate_runs()) == 1
+        assert repeat_case.git("rev-parse", "HEAD") != head  # the report commit
+        [kept] = _kept_outputs(repeat_case.record)
+        text = kept.read_text(encoding="utf-8")
+        assert red["output"] in text and red["stderr"] in text
+        _kept_line(repeat_case.logs, _RED_RUN, kept)
+
+    def test_output_file_that_cannot_be_written_is_logged_and_changes_nothing(self, repeat_case, monkeypatch):
+        head = repeat_case.git("rev-parse", "HEAD")
+        repeat_case.gate(_red_gate(_UNCHANGED_FAILED, counts=_RED_ONCE_COUNTS), _GREEN_GATE)
+        real_mkstemp = tempfile.mkstemp
+
+        def mkstemp(suffix=None, prefix=None, dir=None, text=False):
+            # Only the file of kept output is refused; the repeat note is not.
+            if prefix is not None and ".red-gate-output." in prefix:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), dir)
+            return real_mkstemp(suffix, prefix, dir, text)
+
+        monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+
+        outcome = repeat_case.run()
+
+        # The result is as before: the repeat ran and was green.
+        assert outcome["step"] == "git_push", outcome
+        note = {"check": "pre_push", "commit": head, "failing_tests": [_UNCHANGED_FAILED]}
+        assert [run["notes"] for run in repeat_case.gate_runs()] == [None, [note]]
+        assert _kept_outputs(repeat_case.record) == []
+        assert not list(repeat_case.record.parent.glob("*.txt"))
+        assert any(message.startswith(f"No file was written for the output of a {_RED_RUN}: ")
+                   and "Permission denied" in message for message in repeat_case.logs), repeat_case.logs
 
 
 _LANDING_GATE_NOTE = {"check": "pre_push", "commit": "c" * 40, "failing_tests": [_UNCHANGED_FAILED]}

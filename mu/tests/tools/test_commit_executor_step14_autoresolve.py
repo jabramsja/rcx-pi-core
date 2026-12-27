@@ -30,7 +30,7 @@ import pytest
 
 from mu.tests.tools.module_loader import load_module
 from mu.tests.tools.test_commit_executor_local_review import (
-    CONNECTOR_BOT, ConnectorTimeline, LogTrigger, review_query_faults,
+    CONNECTOR_BOT, SERVICE_CLEAR, SERVICE_QUOTA, ConnectorTimeline, LogTrigger, review_query_faults,
 )
 from tests.repo_root import REPO_ROOT
 
@@ -2895,10 +2895,11 @@ def test_repaired_thread_without_an_answer_stops_the_landing(tmp_path, monkeypat
 
     # Asked once while the record names the commit before; nothing asked while
     # the repair commit's review runs. No answer about the repair within the
-    # wait: no thread is settled, and the open thread stops the landing at the
-    # remaining look (recorded decision).
+    # wait: no thread is settled. RUNNING REVIEW: the remaining look waits for
+    # the review that still runs, for its own 15 minutes and without asking;
+    # then the open thread stops the landing (recorded decision).
     assert timeline.requests == ([30.0] if record == "names-the-commit-before" else [])
-    assert timeline.elapsed() == 30 + commit_mod.BOT_STATE_WAIT_SECONDS
+    assert timeline.elapsed() == 30 + 2 * commit_mod.BOT_STATE_WAIT_SECONDS
     assert landing.settled() == [] and landing.merged == []
     assert outcome["status"] == "bot_findings_pending", outcome
     assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
@@ -2969,7 +2970,10 @@ def test_repaired_thread_remaining_look_reads_a_newer_answer(tmp_path, monkeypat
     assert timeline.queries[-3:] == [285.0, 285.0, 315.0]
     assert outcome["status"] == "bot_findings_pending", outcome
     if newer == "findings-not-shown":
-        assert "does not show" in outcome["errors"][0]
+        # OLDER POINT: the repaired thread is still open, and with this answer
+        # it is the finding.
+        assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
     else:
         assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
         assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_newer"]
@@ -3024,12 +3028,24 @@ def test_repaired_thread_answer_first_seen_after_the_rounds_wait(tmp_path, monke
         assert len(landing.settled()) == (2 if seen_at == "round-recheck" else 1)
         assert len(landing.prompts) == 1
     elif late == "findings-not-shown":
-        # The stop comes from the look that saw the answer: the round's
-        # names the round.
+        # OLDER POINT: the repaired thread is still open, and with this answer
+        # it is the finding of the look that saw the answer.
         assert outcome["status"] == "bot_findings_pending", outcome
-        assert "does not show" in outcome["errors"][0]
-        assert outcome.get("remediation_rounds_attempted") == (1 if seen_at == "round-recheck" else None)
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
         assert landing.settled() == [] and landing.merged == []
+        if seen_at == "round-recheck":
+            # The next round begins with it. GitHub shows nothing the bot
+            # wrote on the repair commit, and that round's agent makes no
+            # edit: nothing is filed, and the landing stops as for a P1 point.
+            assert outcome["remediation_rounds_attempted"] == 2 and len(landing.prompts) == 2
+            assert "defect PRRT_one" in landing.prompts[1]
+            assert outcome["p1_unresolved"] is True
+            assert outcome["errors"] == [
+                f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {RT_REPAIRED[:8]} that GitHub "
+                "does not show, and remediation round 2 made no edit; no finding is filed"]
+        else:
+            assert outcome["errors"] == ["Unresolved findings remain after the remediation/report child commit"]
+            assert len(landing.prompts) == 1
     elif seen_at == "round-recheck":
         # Its finding and the unsettled thread reach the next round, whose
         # agent changed nothing.
@@ -3087,11 +3103,12 @@ def test_repaired_thread_record_first_seen_after_the_rounds_dev_wait(tmp_path, m
     assert 330.0 in timeline.queries
     if findings:
         # Its finding reaches the next round, whose agent changed nothing;
-        # nothing is merged.
+        # nothing is merged. OLDER POINT: with this answer the repaired
+        # thread, open and outdated, is a finding of the round's look as well.
         assert outcome["status"] == "bot_findings_pending", outcome
         assert outcome["remediation_rounds_attempted"] == 2 and len(landing.prompts) == 2
-        assert "found in the repair" in landing.prompts[1]
-        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_new"]
+        assert "found in the repair" in landing.prompts[1] and "defect PRRT_one" in landing.prompts[1]
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_new"]
         assert landing.merged == []
     else:
         # The landing merges once the answer about the repair is in.
@@ -3117,6 +3134,706 @@ def test_repaired_thread_with_another_bots_comment_lands(tmp_path, monkeypatch):
     assert outcome["status"] == "success" and outcome["landed"], outcome
     assert landing.merged == [285.0] and len(landing.prompts) == 1
     assert [line.endswith(": PRRT_one") for line in landing.settled()] == [True, True]
+
+
+# ── OLDER POINT: an answer of findings counts each open thread of the bot ──
+# When the connector's answer about the head says it has findings, each open
+# thread of the bot is a finding, whichever commit the bot wrote it on, also
+# when GitHub calls it outdated (and gives its comment no line). PR 1363
+# (2026-12-26): the bot's only open thread was on the first commit, its
+# record about the head said has_any_findings=true, and its comment about the
+# head said "no major issues". The REPAIRED THREAD landing above, with the
+# filing of points in a report as on dev.
+OP_HEAD = "5" * 40  # the head a landing starts on, after RT_FIRST
+OP_OLDER = "0" * 40  # a commit before RT_FIRST
+RT_REPORT = "4" * 40  # a commit that files points in a report
+OP_NOT_SHOWN = ("{bot} reports findings in {head} that GitHub does not show, and remediation "
+                "round {round} made no edit; no finding is filed")
+OP_REMAIN = ["Unresolved findings remain after the remediation/report child commit"]
+
+
+def _op_thread(timeline, thread_id):
+    return next(t for t in timeline.pr["reviewThreads"]["nodes"] if t["id"] == thread_id)
+
+
+def _op_outdated(timeline, thread_id):
+    """GitHub marks the thread outdated and gives its comment no line."""
+    thread = _op_thread(timeline, thread_id)
+    thread["isOutdated"] = True
+    thread["comments"]["nodes"][0]["line"] = None
+
+
+def _op_close(timeline, thread_id):
+    _op_thread(timeline, thread_id)["isResolved"] = True
+
+
+def _op_delete(timeline, thread_id):
+    timeline.pr["reviewThreads"]["nodes"].remove(_op_thread(timeline, thread_id))
+
+
+def _op_no_major_issues(timeline, head):
+    """The bot's comment about ``head``: "Didn't find any major issues"."""
+    timeline.comment(SERVICE_CLEAR.replace("`b27d1d8861`", f"`{head[:10]}`"))
+
+
+def _op_note(path, head, findings):
+    """An answer about ``head`` that an earlier start noted in the continuation record."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved[commit_mod.BOT_REVIEW_ANSWER_KEY] = {"commit": head, "has_any_findings": findings}
+    path.write_text(json.dumps(saved), encoding="utf-8")
+
+
+def _op_spoil(path, how, *, head):
+    """NOTED ANSWER: a record that cannot be read, holds no JSON object, is missing, or has no note."""
+    if how == "read-error":
+        path.unlink()
+        path.mkdir()
+    elif how == "not-json":
+        path.write_text("{not json", encoding="utf-8")
+    elif how == "not-an-object":
+        path.write_text(json.dumps([{commit_mod.BOT_REVIEW_ANSWER_KEY: {
+            "commit": head, "has_any_findings": False}}]), encoding="utf-8")
+    elif how == "missing":
+        path.unlink()
+    else:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved.pop(commit_mod.BOT_REVIEW_ANSWER_KEY, None)
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+
+class _OlderPointLanding(_RepairedThreadLanding):
+    """The REPAIRED THREAD landing, filing points in a report as on dev.
+
+    A round's agent may end with an error (``("error", None)``). A report
+    commit takes the next of ``pushes``; the executor's query for the threads
+    of filed points, and its closing of them, go to the timeline.
+    """
+
+    def __init__(self, tmp_path, monkeypatch, timeline, **kwargs):
+        super().__init__(tmp_path, monkeypatch, timeline, **kwargs)
+        self.reports, self.closed = [], []
+        monkeypatch.setattr(commit_mod.subprocess, "run", self.graphql)
+
+    def run_adapter(self, spec, *, prompt_text, repo_root, **kwargs):
+        if self.rounds and self.rounds[0][0] == "error":
+            self.prompts.append(prompt_text)
+            self.rounds.pop(0)
+            self.changed = False
+            raise RuntimeError("bot_remediation adapter timed out after 600s")
+        return super().run_adapter(spec, prompt_text=prompt_text, repo_root=repo_root, **kwargs)
+
+    def run_command(self, cmd, cwd=None, timeout=None, check=True, env=None):
+        if cmd == ["git", "reset", "-q", "HEAD"]:
+            self.commands.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:4] == ["git", "add", "-f", "--"] and len(cmd) == 5:
+            self.commands.append(list(cmd))
+            self.reports.append((cmd[4], (self.repo / cmd[4]).read_text(encoding="utf-8")))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return super().run_command(cmd, cwd=cwd, timeout=timeout, check=check, env=env)
+
+    def graphql(self, args, **kwargs):
+        assert list(args) == ["gh", "api", "graphql", "--input", "-"], args
+        payload = json.loads(kwargs["input"])
+        if payload["query"].startswith("mutation"):
+            thread_id = payload["variables"]["id"]
+            self.closed.append(thread_id)
+            _op_close(self.timeline, thread_id)
+            answer = {"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}}
+        else:
+            answer = {"data": {"repository": {"pullRequest": self.timeline.query()}}}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(answer), stderr="")
+
+    def nothing_filed(self):
+        return (self.reports == [] and self.closed == [] and self.merged == []
+                and not any(c[:3] == ["git", "commit", "-m"] and "auto-deferred" in c[3]
+                            for c in self.commands))
+
+
+@pytest.mark.parametrize("anchor", ["in-place", "outdated"])
+def test_older_point_pr1363_course_lands(tmp_path, monkeypatch, anchor):
+    # The bot's one open thread is on the first commit, and the record names
+    # that commit. Asked at once, the head's review runs from 20 s; the bot
+    # comments "no major issues" about the head at 200 s and completes, with
+    # findings, at 201 s. The repair commit's review finds nothing.
+    timeline = ConnectorTimeline(OP_HEAD, branch=RT_BRANCH)
+    timeline.thread("PRRT_one", "**P2** defect PRRT_one", commit_sha=RT_FIRST)
+    if anchor == "outdated":
+        _op_outdated(timeline, "PRRT_one")
+    timeline.status(RT_FIRST, "completed", findings=True)
+    timeline.at(20, lambda: timeline.status(OP_HEAD, "running"))
+    timeline.at(200, lambda: _op_no_major_issues(timeline, OP_HEAD))
+    timeline.at(201, lambda: timeline.status(OP_HEAD, "completed", findings=True))
+    _rt_review(timeline, RT_REPAIRED, running=270, completed=480)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                 pushes=[RT_REPAIRED])
+
+    outcome = landing.run()
+
+    # A repair round began with the older thread; the answer about the repair
+    # commit has no findings, and the PR is merged.
+    assert timeline.requests == [0.0, 240.0]
+    assert len(landing.prompts) == 1 and "defect PRRT_one" in landing.prompts[0]
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [510.0]
+    assert landing.reports == [] and landing.closed == []
+
+
+@pytest.mark.parametrize("second", ["no-findings", "findings"])
+@pytest.mark.parametrize("anchor", ["in-place", "outdated-by-the-repair"])
+def test_older_point_repair_that_does_not_satisfy_the_bot(tmp_path, monkeypatch, anchor, second):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(head):
+        if anchor == "outdated-by-the-repair" and head == RT_REPAIRED:
+            _op_outdated(timeline, "PRRT_one")
+
+    # The answer about the first repair commit has findings, with no new
+    # comment; the second repair commit's review answers ``second``.
+    _rt_review(timeline, RT_REPAIRED, findings=True)
+    _rt_review(timeline, RT_SECOND, findings=second == "findings", running=300, completed=450)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline,
+                                 rounds=[(True, RT_REPAIRED_ONE), (True, RT_REPAIRED_ONE)], on_push=push)
+
+    outcome = landing.run()
+
+    # The second round began with the finding.
+    assert timeline.requests == [30.0, 285.0]
+    assert len(landing.prompts) == 2 and "defect PRRT_one" in landing.prompts[1]
+    assert landing.reports == [] and landing.closed == []
+    if second == "no-findings":
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert landing.merged == [480.0]
+    else:
+        # As on dev for a finding left after the last round.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["remediation_rounds_attempted"] == 2
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+        assert landing.merged == []
+
+
+@pytest.mark.parametrize("anchor", ["in-place", "outdated"])
+def test_older_point_answer_first_seen_at_the_remaining_look(tmp_path, monkeypatch, anchor):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(_head):
+        if anchor == "outdated":
+            _op_outdated(timeline, "PRRT_one")
+
+    # The repair commit's review runs from 60 s and is still running at the
+    # last query of the round's wait.
+    _rt_review(timeline, RT_REPAIRED, completed=None)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                 on_push=push)
+    real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+    def refresh(*args, **kwargs):
+        # It completes, with findings and no new comment, just before the
+        # remaining look.
+        timeline.status(RT_REPAIRED, "completed", findings=True)
+        return real_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+
+    outcome = landing.run()
+
+    wait_end = 30.0 + commit_mod.BOT_STATE_WAIT_SECONDS
+    assert timeline.requests == [30.0] and wait_end + 30 in timeline.queries
+    # No merge, with dev's reason for findings that are left.
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == OP_REMAIN
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+    assert len(landing.prompts) == 1 and landing.merged == [] and landing.settled() == []
+
+
+@pytest.mark.parametrize("beside", ["no-thread", "older-closed-thread"])
+def test_older_point_round_look_answer_nothing_explains_stops_naming_the_rounds_findings(
+    tmp_path, monkeypatch, beside,
+):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(_head):
+        # A person closed the repaired thread; or its comment, and with it
+        # the thread, is gone.
+        (_op_close if beside == "older-closed-thread" else _op_delete)(timeline, "PRRT_one")
+
+    _rt_review(timeline, RT_REPAIRED, findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                 on_push=push)
+
+    outcome = landing.run()
+
+    # The landing stops as on dev; the response names the round's findings.
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == [
+        f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {RT_REPAIRED[:8]} that GitHub "
+        "does not show; nothing it found in this commit can be repaired yet"]
+    assert outcome["remediation_rounds_attempted"] == 1
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+    assert landing.merged == [] and landing.reports == []
+
+
+@pytest.mark.parametrize("beside", ["no-thread", "older-closed-thread"])
+def test_older_point_remaining_look_answer_nothing_explains_stops_as_dev(tmp_path, monkeypatch, beside):
+    timeline = _rt_timeline("PRRT_one")
+    _rt_review(timeline, RT_REPAIRED, completed=None)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)])
+    real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+    def refresh(*args, **kwargs):
+        # Before the remaining look the thread is closed, or gone, and the
+        # repair commit's review completes with findings.
+        (_op_close if beside == "older-closed-thread" else _op_delete)(timeline, "PRRT_one")
+        timeline.status(RT_REPAIRED, "completed", findings=True)
+        return real_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+
+    outcome = landing.run()
+
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == [
+        f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {RT_REPAIRED[:8]} that GitHub "
+        "does not show; nothing it found in this commit can be repaired yet"]
+    assert outcome["bot_findings"] == []
+    assert landing.merged == []
+
+
+def test_older_point_closed_thread_of_the_repair_commit_lets_the_landing_go_on(tmp_path, monkeypatch):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(_head):
+        # A person closed the repaired thread.
+        _op_close(timeline, "PRRT_one")
+
+    # The repair commit's review writes a point, whose thread a person
+    # closes before the look reads it, and completes with findings.
+    timeline.at(240, lambda: timeline.thread(
+        "PRRT_new", "**P2** point in the repair", commit_sha=RT_REPAIRED, resolved=True))
+    _rt_review(timeline, RT_REPAIRED, findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                 on_push=push)
+
+    outcome = landing.run()
+
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [285.0] and len(landing.prompts) == 1
+
+
+@pytest.mark.parametrize("anchor", ["in-place", "outdated"])
+@pytest.mark.parametrize("level", ["P1", "P2"])
+@pytest.mark.parametrize("agent", ["no-edit", "agent-error", "no-edit-after-no-major-issues"])
+def test_older_point_first_round_without_an_edit_files_nothing(tmp_path, monkeypatch, agent, level, anchor):
+    # GitHub shows nothing the bot wrote on the head; the agent makes no edit
+    # for the older point outside the guarded folders.
+    timeline = ConnectorTimeline(OP_HEAD, branch=RT_BRANCH)
+    timeline.thread("PRRT_one", f"**{level}** older point PRRT_one", commit_sha=RT_FIRST)
+    if anchor == "outdated":
+        _op_outdated(timeline, "PRRT_one")
+    timeline.status(OP_HEAD, "completed", findings=True)
+    if agent == "no-edit-after-no-major-issues":
+        _op_no_major_issues(timeline, OP_HEAD)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, pushes=[RT_REPORT],
+                                 rounds=[("error" if agent == "agent-error" else False, None)])
+
+    outcome = landing.run()
+
+    # Nothing is filed, nothing merged, and the response names the point.
+    assert len(landing.prompts) == 1 and "older point PRRT_one" in landing.prompts[0]
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["p1_unresolved"] is True
+    assert outcome["remediation_rounds_attempted"] == 1
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+    assert outcome["errors"] == [OP_NOT_SHOWN.format(bot=commit_mod.BOT_REVIEW_LOGIN, head=OP_HEAD[:8], round=1)]
+    assert landing.nothing_filed()
+    assert not (landing.repo / "reports").exists()
+
+
+@pytest.mark.parametrize("anchor", ["in-place", "outdated"])
+@pytest.mark.parametrize("level", ["P1", "P2"])
+def test_older_point_second_round_without_an_edit_files_nothing(tmp_path, monkeypatch, level, anchor):
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    timeline.thread("PRRT_one", f"**{level}** defect PRRT_one", commit_sha=RT_FIRST)
+    timeline.status(RT_FIRST, "completed", findings=True)
+
+    def push(_head):
+        if anchor == "outdated":
+            _op_outdated(timeline, "PRRT_one")
+
+    # The first repair does not satisfy the bot: the answer about the repair
+    # commit has findings, with no new comment; the second round's agent makes
+    # no edit.
+    _rt_review(timeline, RT_REPAIRED, findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, on_push=push,
+                                 rounds=[(True, RT_REPAIRED_ONE), (False, None)],
+                                 pushes=[RT_REPAIRED, RT_REPORT])
+
+    outcome = landing.run()
+
+    assert len(landing.prompts) == 2 and "defect PRRT_one" in landing.prompts[1]
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["p1_unresolved"] is True
+    assert outcome["remediation_rounds_attempted"] == 2
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+    assert outcome["errors"] == [OP_NOT_SHOWN.format(bot=commit_mod.BOT_REVIEW_LOGIN, head=RT_REPAIRED[:8], round=2)]
+    assert landing.nothing_filed()
+
+
+def test_older_point_head_thread_beside_an_older_outdated_point_are_filed_together(tmp_path, monkeypatch):
+    # An open P2 thread on the head beside an older outdated P2, both outside
+    # the guarded folders; the agent makes no edit.
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    timeline.thread("PRRT_older", "**P2** older point PRRT_older", commit_sha=OP_OLDER)
+    _op_outdated(timeline, "PRRT_older")
+    timeline.thread("PRRT_head", "**P2** point PRRT_head", commit_sha=RT_FIRST)
+    timeline.status(RT_FIRST, "completed", findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(False, None)], pushes=[RT_REPORT])
+
+    outcome = landing.run()
+
+    # Both are filed in one report; the executor closes the head's thread and
+    # leaves the outdated one; the merge script is called.
+    [(report_path, report)] = landing.reports
+    assert report_path == "reports/deferred/non_blocking/pr673_bot_auto_deferred_repaired-thread.md"
+    assert "older point PRRT_older" in report and "point PRRT_head" in report
+    assert landing.closed == ["PRRT_head"]
+    assert {t["id"]: t["isResolved"] for t in timeline.pr["reviewThreads"]["nodes"]} == {
+        "PRRT_older": False, "PRRT_head": True}
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [30.0]
+
+
+@pytest.mark.parametrize("p2_on", ["head", "first-commit"])
+def test_older_point_in_place_p2_beside_an_older_outdated_p1_files_nothing(tmp_path, monkeypatch, p2_on):
+    timeline = ConnectorTimeline(OP_HEAD, branch=RT_BRANCH)
+    timeline.thread("PRRT_p1", "**P1** older defect PRRT_p1", commit_sha=OP_OLDER)
+    _op_outdated(timeline, "PRRT_p1")
+    timeline.thread("PRRT_p2", "**P2** point PRRT_p2", commit_sha=OP_HEAD if p2_on == "head" else RT_FIRST)
+    timeline.status(OP_HEAD, "completed", findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(False, None)], pushes=[RT_REPORT])
+
+    outcome = landing.run()
+
+    # The round is given both; with no edit nothing is filed, nothing merged,
+    # and the response names both.
+    assert "older defect PRRT_p1" in landing.prompts[0] and "point PRRT_p2" in landing.prompts[0]
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["p1_unresolved"] is True and outcome["remediation_rounds_attempted"] == 1
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_p1", "PRRT_p2"]
+    assert landing.nothing_filed()
+
+
+def test_older_point_new_point_on_the_repair_beside_the_outdated_repaired_thread(tmp_path, monkeypatch):
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(head):
+        if head == RT_REPAIRED:
+            _op_outdated(timeline, "PRRT_one")
+
+    # The bot writes a new point on the first repair's commit, while the
+    # repaired thread is open and outdated; the second repair commit's review
+    # finds nothing.
+    timeline.at(240, lambda: timeline.thread("PRRT_new", "**P1** defect in the repair", commit_sha=RT_REPAIRED))
+    _rt_review(timeline, RT_REPAIRED, findings=True)
+    _rt_review(timeline, RT_SECOND, running=300, completed=450)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, on_push=push, rounds=[
+        (True, RT_REPAIRED_ONE),
+        (True, '{"findings": [{"finding": 1, "repaired": true}, {"finding": 2, "repaired": true}]}')])
+
+    outcome = landing.run()
+
+    # The second round is given both, and the PR merges.
+    assert len(landing.prompts) == 2
+    assert "defect PRRT_one" in landing.prompts[1] and "defect in the repair" in landing.prompts[1]
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [480.0]
+
+
+# ── RUNNING REVIEW: the remaining look waits for a running review ───────
+
+
+def _running_review_landing(tmp_path, monkeypatch, after, *, running=True):
+    """A landing whose remaining look begins while the head's review runs.
+
+    ``after="round"``: the repair rewrote the commented line, the repair
+    commit's review runs from its push on, and the round's look ends without
+    an answer at 930 s. ``after="report"``: the agent makes no edit, both
+    points are filed in a report commit at 30 s (the executor closes the
+    head's thread), and the connector reviews the report commit from its push
+    on. Returns the timeline, the landing, the head and when the remaining
+    look begins. Without ``running`` the record keeps naming the first commit.
+    """
+    if after == "round":
+        timeline = _rt_timeline("PRRT_one")
+
+        def push(head):
+            _op_outdated(timeline, "PRRT_one")
+            if running:
+                timeline.status(head, "running")
+
+        landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                     pushes=[RT_REPAIRED], on_push=push)
+        return timeline, landing, RT_REPAIRED, 30.0 + commit_mod.BOT_STATE_WAIT_SECONDS
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    timeline.thread("PRRT_one", "**P2** older point PRRT_one", commit_sha=OP_OLDER)
+    _op_outdated(timeline, "PRRT_one")
+    timeline.thread("PRRT_head", "**P2** point PRRT_head", commit_sha=RT_FIRST)
+    timeline.status(RT_FIRST, "completed", findings=True)
+
+    def push(head):
+        if running:
+            timeline.status(head, "running")
+
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(False, None)],
+                                 pushes=[RT_REPORT], on_push=push)
+    return timeline, landing, RT_REPORT, 30.0
+
+
+@pytest.mark.parametrize("after", ["round", "report"])
+def test_running_review_completed_in_the_remaining_look_is_its_answer(tmp_path, monkeypatch, after):
+    timeline, landing, head, look = _running_review_landing(tmp_path, monkeypatch, after)
+    # Completed, with no findings, 3 minutes after the remaining look began.
+    timeline.at(look + 180, lambda: timeline.status(head, "completed", findings=False))
+
+    outcome = landing.run()
+
+    # Merged after that, not before: its findings are read 30 s later.
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [look + 210]
+    assert any(f"review of {head[:8]} is running; waiting" in line for line in landing.log)
+    note = json.loads(landing.continuation.read_text())[commit_mod.BOT_REVIEW_ANSWER_KEY]
+    assert note == {"commit": head, "has_any_findings": False}
+    # The review ran without a request.
+    assert timeline.requests == []
+
+
+@pytest.mark.parametrize("after", ["round", "report"])
+def test_running_review_completed_with_a_finding_stops_the_landing(tmp_path, monkeypatch, after):
+    timeline, landing, head, look = _running_review_landing(tmp_path, monkeypatch, after)
+    timeline.at(look + 178, lambda: timeline.thread("PRRT_new", "**P2** point in the head", commit_sha=head))
+    timeline.at(look + 180, lambda: timeline.status(head, "completed", findings=True))
+
+    outcome = landing.run()
+
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == OP_REMAIN
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one", "PRRT_new"]
+    assert landing.merged == [] and timeline.elapsed() == look + 210
+
+
+@pytest.mark.parametrize("noted", ["nothing", "findings"])
+@pytest.mark.parametrize("after", ["round", "report"])
+def test_running_review_never_completed_goes_on_as_dev(tmp_path, monkeypatch, after, noted):
+    timeline, landing, head, look = _running_review_landing(tmp_path, monkeypatch, after)
+    if noted == "findings":
+        # An earlier start noted an answer about the head with findings.
+        timeline.at(look + 60, lambda: _op_note(landing.continuation, head, True))
+
+    outcome = landing.run()
+
+    window_end = look + commit_mod.BOT_STATE_WAIT_SECONDS
+    assert window_end in timeline.queries
+    if noted == "nothing":
+        # After 15 minutes, as on dev without an answer: the open outdated
+        # thread is no finding then.
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert landing.merged == [window_end]
+    else:
+        # The noted answer counts; the open outdated thread is its finding.
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["errors"] == OP_REMAIN
+        assert [f["thread_id"] for f in outcome["bot_findings"]] == ["PRRT_one"]
+        assert landing.merged == []
+
+
+@pytest.mark.parametrize("after", ["round", "report"])
+def test_running_review_record_naming_the_commit_before_is_not_waited_for(tmp_path, monkeypatch, after):
+    timeline, landing, head, look = _running_review_landing(tmp_path, monkeypatch, after, running=False)
+
+    outcome = landing.run()
+
+    # No wait at the remaining look: as on dev, at once.
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [look]
+    assert not any(f"review of {head[:8]} is running" in line for line in landing.log)
+
+
+@pytest.mark.parametrize("record", ["read-error", "not-json", "not-an-object", "missing", "no-note"])
+def test_noted_answer_remaining_look_reads_the_continuation_record_strictly(tmp_path, monkeypatch, record):
+    timeline, landing, head, look = _running_review_landing(tmp_path, monkeypatch, "round")
+    timeline.at(look + 60, lambda: _op_spoil(landing.continuation, record, head=head))
+
+    outcome = landing.run()
+
+    if record in ("read-error", "not-json", "not-an-object"):
+        assert outcome["status"] == "error", outcome
+        assert outcome["errors"][0].startswith("Bot review answer could not be noted: the continuation record ")
+        assert landing.merged == []
+    else:
+        # Nothing noted: as on dev without an answer.
+        assert outcome["status"] == "success" and outcome["landed"], outcome
+        assert landing.merged == [look + commit_mod.BOT_STATE_WAIT_SECONDS]
+
+
+# RUNNING REVIEW with the round's answer about the head: the repair round has
+# an answer about the repair commit, and a person asks for another review of
+# that same commit. It runs when the look after the repair rounds begins and
+# is waited for all the same; the round's answer is the fallback.
+
+
+def _same_head_running_landing(tmp_path, monkeypatch, *, anchor="in-place"):
+    """A landing whose remaining look begins while the repair commit is reviewed again.
+
+    The repair commit's review runs from 60 s and completes, finding nothing,
+    at 250 s; the round's look reads it at 285 s, and the round ends. Then,
+    before the remaining look's first query, a person asks for another review
+    of the same commit, and it runs. With ``anchor="outdated"`` the repair
+    rewrote the commented line. Returns the timeline, the landing and when
+    the remaining look begins.
+    """
+    timeline = _rt_timeline("PRRT_one")
+
+    def push(_head):
+        if anchor == "outdated":
+            _op_outdated(timeline, "PRRT_one")
+
+    _rt_review(timeline, RT_REPAIRED)
+    landing = _RepairedThreadLanding(tmp_path, monkeypatch, timeline, rounds=[(True, RT_REPAIRED_ONE)],
+                                     on_push=push)
+    real_refresh = commit_mod._refresh_pr_head_after_executor_update  # ANTICHEAT_OK: wrap the real head refresh before the remaining look
+
+    def refresh(*args, **kwargs):
+        timeline.comment("@codex review", author={"login": "founder", "__typename": "User"})
+        timeline.status(RT_REPAIRED, "running")
+        return real_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(commit_mod, "_refresh_pr_head_after_executor_update", refresh)
+    return timeline, landing, 285.0
+
+
+@pytest.mark.parametrize("anchor", ["in-place", "outdated"])
+@pytest.mark.parametrize("finding", ["new-thread", "no-new-comment"])
+def test_running_review_after_the_rounds_answer_with_a_finding_withholds_the_merge(
+    tmp_path, monkeypatch, finding, anchor,
+):
+    timeline, landing, look = _same_head_running_landing(tmp_path, monkeypatch, anchor=anchor)
+    # The repeated review completes with a finding 3 minutes after the
+    # remaining look began.
+    if finding == "new-thread":
+        timeline.at(look + 178, lambda: timeline.thread(
+            "PRRT_retry", "**P2** found by the repeated review", commit_sha=RT_REPAIRED))
+    timeline.at(look + 180, lambda: timeline.status(RT_REPAIRED, "completed", findings=True))
+
+    outcome = landing.run()
+
+    # Waited for, without a request; its answer takes the round's place: noted,
+    # with its findings read 30 s later. The repaired thread, still open, is
+    # not settled by it, and nothing is merged.
+    assert any(f"review of {RT_REPAIRED[:8]} is running; waiting" in line for line in landing.log)
+    assert timeline.requests == [30.0]
+    note = json.loads(landing.continuation.read_text())[commit_mod.BOT_REVIEW_ANSWER_KEY]
+    assert note == {"commit": RT_REPAIRED, "has_any_findings": True}
+    assert timeline.elapsed() == look + 210
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == OP_REMAIN
+    assert [f["thread_id"] for f in outcome["bot_findings"]] == (
+        ["PRRT_one", "PRRT_retry"] if finding == "new-thread" else ["PRRT_one"])
+    assert landing.merged == []
+    # Settled at the round's look only; an outdated thread was no finding there.
+    assert len(landing.settled()) == (1 if anchor == "in-place" else 0)
+
+
+def test_running_review_after_the_rounds_answer_completed_clean_merges_after_it(tmp_path, monkeypatch):
+    timeline, landing, look = _same_head_running_landing(tmp_path, monkeypatch)
+    timeline.at(look + 180, lambda: timeline.status(RT_REPAIRED, "completed", findings=False))
+
+    outcome = landing.run()
+
+    # Merged after it, not before: its findings are read 30 s later, and the
+    # repaired thread is settled again by it.
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [look + 210]
+    assert timeline.requests == [30.0]
+    assert len(landing.settled()) == 2
+
+
+def test_running_review_after_the_rounds_answer_never_completed_keeps_the_rounds_answer(tmp_path, monkeypatch):
+    timeline, landing, look = _same_head_running_landing(tmp_path, monkeypatch)
+
+    outcome = landing.run()
+
+    # After this look's 15 minutes the round's answer is the answer, read from
+    # a query made then, and the repaired thread is settled by it again.
+    window_end = look + commit_mod.BOT_STATE_WAIT_SECONDS
+    assert any("the answer this landing saw about it before this look counts" in line for line in landing.log)
+    assert not any("the answer noted for it counts" in line for line in landing.log)
+    assert window_end in timeline.queries
+    assert outcome["status"] == "success" and outcome["landed"], outcome
+    assert landing.merged == [window_end]
+    assert len(landing.settled()) == 2
+
+
+def test_running_review_after_the_rounds_answer_ended_by_a_usage_limit_notice(tmp_path, monkeypatch):
+    timeline, landing, look = _same_head_running_landing(tmp_path, monkeypatch)
+    # The connector posts its usage-limit notice instead of completing.
+    timeline.at(look + 60, lambda: timeline.comment(SERVICE_QUOTA))
+
+    outcome = landing.run()
+
+    # The wait ends there; the look goes on as on dev, with the round's answer
+    # and from that query, and dev's rule for the notice stops the landing.
+    assert any("usage-limit notice seen" in line for line in landing.log)
+    assert timeline.elapsed() == look + 60
+    assert outcome["status"] == "error", outcome
+    assert outcome["errors"] == [f"{commit_mod.BOT_REVIEW_LOGIN} issue comment reported usage-limit exhaustion"]
+    assert landing.merged == []
+
+
+# ── WHOLE TEXT: the round's prompt and the report hold each whole finding ──
+_WHOLE_LAST = "Only this last sentence says what to change: keep the whole text of each finding."
+_WHOLE_BODY = ("**P2** Whole text of a finding\n\n"
+               + "The reason comes first, and it is long. " * 30)[:989 - len(_WHOLE_LAST) - 1] + " " + _WHOLE_LAST
+
+
+def test_whole_text_reaches_the_rounds_prompt_and_the_report(tmp_path, monkeypatch):
+    assert len(_WHOLE_BODY) == 989 and _WHOLE_BODY.index(_WHOLE_LAST) > 500
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    timeline.thread("PRRT_long", _WHOLE_BODY, commit_sha=RT_FIRST)
+    timeline.status(RT_FIRST, "completed", findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(False, None)], pushes=[RT_REPORT])
+
+    outcome = landing.run()
+
+    # The last sentence is in the round's prompt, and in the report when the
+    # agent makes no edit.
+    assert _WHOLE_LAST in landing.prompts[0]
+    [(_, report)] = landing.reports
+    assert _WHOLE_BODY in report
+    assert landing.closed == ["PRRT_long"]
+    assert outcome["status"] == "success" and landing.merged == [30.0]
+
+
+def test_whole_text_p_level_is_read_from_the_first_500_characters(tmp_path, monkeypatch):
+    body = (("**P2** A point outside the guarded folders\n\n" + "Its reason is long. " * 30)[:520]
+            + " It is not the P1 defect of the other module.")
+    assert body.index("P1") > 500
+    timeline = ConnectorTimeline(RT_FIRST, branch=RT_BRANCH)
+    timeline.thread("PRRT_p2", body, commit_sha=RT_FIRST)
+    timeline.status(RT_FIRST, "completed", findings=True)
+    landing = _OlderPointLanding(tmp_path, monkeypatch, timeline, rounds=[(False, None)], pushes=[RT_REPORT])
+
+    outcome = landing.run()
+
+    # Filed as on dev: its P-level, read from its first 500 characters, is P2.
+    assert any("auto-deferring 1 non-blocking finding(s)" in line for line in landing.log)
+    [(_, report)] = landing.reports
+    assert body in report
+    # As on dev, the executor does not close a thread whose text names P1, so
+    # the open thread stops the landing at the look after the rounds.
+    assert landing.closed == []
+    assert outcome["status"] == "bot_findings_pending", outcome
+    assert outcome["errors"] == OP_REMAIN
+    assert landing.merged == []
 
 
 @pytest.mark.parametrize("text,repaired", [

@@ -1398,7 +1398,9 @@ class TestDispatcherConfig:
         First: the committed single-step limits of a landing without a repair
         round whose gate and CI each run once more (two supervisor reviews,
         two pre-push runs, two CI waits, two CI checks). Second: the usual
-        duration with both repair rounds and every repeat, from named minutes.
+        duration with both repair rounds and every repeat, from named minutes;
+        the look after the repair rounds waits for a running review of the
+        head as each other look does (RUNNING REVIEW).
         """
         timeouts = json.loads(
             (REPO_ROOT / "mu" / "tools" / "executors" / "executor_config.json").read_text()
@@ -1415,14 +1417,16 @@ class TestDispatcherConfig:
         landing_min, repair_round_min, gate_repeat_min, ci_repeat_min, bot_wait_min = 88, 60, 28, 24, 15
         repair_rounds = commit_mod.BOT_REMEDIATION_MAX_ROUNDS
         commits = 1 + repair_rounds  # the wave's commit and one per repair round
-        looks = 1 + repair_rounds  # the first look and one after each repair round
+        # The first look, one after each repair round, and the look after the
+        # repair rounds.
+        looks = 2 + repair_rounds
         usual_min = (
             landing_min
             + repair_rounds * repair_round_min
             + commits * (gate_repeat_min + ci_repeat_min)
             + looks * bot_wait_min
         )
-        assert usual_min == 409
+        assert usual_min == 424
         assert commit_mod.BOT_STATE_WAIT_SECONDS == bot_wait_min * 60
         assert limit > usual_min * 60
 
@@ -8419,6 +8423,31 @@ class _BotStateRepairRound:
         return json.loads(self.continuation.read_text()).get(commit_mod.BOT_REVIEW_ANSWER_KEY)
 
 
+def _outdated(timeline, thread_id):
+    """GitHub marks the thread outdated and gives its comment no line."""
+    thread = next(t for t in timeline.pr["reviewThreads"]["nodes"] if t["id"] == thread_id)
+    thread["isOutdated"] = True
+    thread["comments"]["nodes"][0]["line"] = None
+
+
+def _spoil_continuation(path, how, *, head):
+    """NOTED ANSWER: a record that cannot be read, holds no JSON object, is missing, or notes another commit."""
+    if how == "read-error":
+        path.unlink()
+        path.mkdir()
+    elif how == "not-json":
+        path.write_text("{not json", encoding="utf-8")
+    elif how == "not-an-object":
+        path.write_text(json.dumps([{commit_mod.BOT_REVIEW_ANSWER_KEY: {
+            "commit": head, "has_any_findings": False}}]), encoding="utf-8")
+    elif how == "missing":
+        path.unlink()
+    else:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved[commit_mod.BOT_REVIEW_ANSWER_KEY] = {"commit": BOT_STATE_MOVED, "has_any_findings": True}
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+
 class TestCommitContinuationAndBotFreshness:
     """Regression coverage for bounded post-commit continuation and bot freshness."""
 
@@ -9392,12 +9421,22 @@ class TestCommitContinuationAndBotFreshness:
 
         outcome = landing.run()
 
+        assert landing.merged == [] and timeline.requests == []
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+        if shown == "older-commit-thread":
+            # OLDER POINT: with this answer the bot's open thread of an older
+            # commit is the finding; a repair round begins with it, told that
+            # GitHub shows nothing of the head.
+            assert outcome.get("repair_round_entered"), outcome
+            [(findings, kwargs)] = landing.remediation
+            assert [finding["thread_id"] for finding in findings] == ["PRRT_old"]
+            assert kwargs["findings_not_shown_on_head"] is True
+            return
         assert outcome["status"] == "bot_findings_pending", outcome
         assert outcome["errors"] == [
             f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {BOT_STATE_HEAD[:8]} that GitHub "
             "does not show; nothing it found in this commit can be repaired yet"]
-        assert landing.remediation == [] and landing.merged == [] and timeline.requests == []
-        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+        assert landing.remediation == []
 
     def test_bot_state_closed_thread_of_the_head_lets_the_landing_go_on(self, tmp_path, monkeypatch):
         timeline = _ConnectorTimeline()
@@ -9862,12 +9901,15 @@ class TestCommitContinuationAndBotFreshness:
         assert timeline.requests == [0.0]
         assert lane.note() == {"commit": BOT_STATE_REPAIRED, "has_any_findings": True}
         assert max(timeline.queries) == 390.0
-        # The new finding reached the next round; nothing landed.
+        # The new finding reached the next round; nothing landed. OLDER POINT:
+        # with this answer the repaired thread, open and outdated, is a
+        # finding of the round's look as well.
         assert len(lane.prompts) == 2
         assert "first defect" in lane.prompts[0] and "new defect in the repair" in lane.prompts[1]
+        assert "first defect" in lane.prompts[1]
         assert outcome["status"] == "bot_findings_pending", outcome
         assert outcome["remediation_rounds_attempted"] == 2
-        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_new"]
+        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_first", "PRRT_new"]
 
     def test_bot_state_repair_round_ends_clean_on_the_new_heads_record(self, tmp_path, monkeypatch):
         timeline = _ConnectorTimeline()
@@ -10288,13 +10330,152 @@ class TestCommitContinuationAndBotFreshness:
         assert any("status record first seen after the short wait" in line for line in lane.log)
         assert lane.note() == {"commit": BOT_STATE_REPAIRED, "has_any_findings": True}
         assert max(timeline.queries) == (335.0 if seen == "names-the-commit-before" else 330.0)
-        # The new finding reached the next round instead of the merge.
+        # The new finding reached the next round instead of the merge. OLDER
+        # POINT: with this answer the repaired thread, open and outdated, is a
+        # finding of the round's look as well.
         assert len(lane.prompts) == 2
         assert "first defect" in lane.prompts[0] and "new defect in the repair" in lane.prompts[1]
         assert outcome["status"] == "bot_findings_pending", outcome
         assert outcome["remediation_rounds_attempted"] == 2
-        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_new"]
+        assert [finding["thread_id"] for finding in outcome["bot_findings"]] == ["PRRT_first", "PRRT_new"]
         assert not any("skipping auto-defer" in line or "auto-deferring" in line for line in lane.log)
+
+    # ── OLDER POINT at the first look ───────────────────────────────────
+
+    @pytest.mark.parametrize("anchor", ["in-place", "outdated"])
+    def test_older_point_first_look_pr1363_begins_a_round_with_the_older_open_thread(
+        self, tmp_path, monkeypatch, anchor,
+    ):
+        # PR 1363: the bot's one open thread is on the first commit, and the
+        # record names that commit. The landing asks for a review of the head;
+        # the bot comments "no major issues" about the head, and its completed
+        # record about the head says it has findings.
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_old", "**P2** older point the bot still holds", commit_sha=BOT_STATE_OLD)
+        if anchor == "outdated":
+            _outdated(timeline, "PRRT_old")
+        timeline.status(BOT_STATE_OLD, "completed", findings=True)
+        timeline.at(40, lambda: timeline.status(BOT_STATE_HEAD, "running"))
+        timeline.at(200, lambda: timeline.comment(
+            SERVICE_CLEAR.replace("`b27d1d8861`", f"`{BOT_STATE_HEAD[:10]}`")))
+        timeline.at(201, lambda: timeline.status(BOT_STATE_HEAD, "completed", findings=True))
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert timeline.requests == [0.0]
+        assert landing.note() == {"commit": BOT_STATE_HEAD, "has_any_findings": True}
+        # The older open thread is the finding, also when outdated; GitHub
+        # shows nothing the bot wrote on the head, which the round is told.
+        assert outcome.get("repair_round_entered"), outcome
+        [(findings, kwargs)] = landing.remediation
+        assert [finding["thread_id"] for finding in findings] == ["PRRT_old"]
+        assert findings[0]["line"] == (3 if anchor == "in-place" else None)
+        assert kwargs["findings_not_shown_on_head"] is True
+        assert landing.merged == []
+
+    @pytest.mark.parametrize("beside", ["no-thread", "older-closed-thread"])
+    def test_older_point_first_look_answer_nothing_explains_stops_as_dev(self, tmp_path, monkeypatch, beside):
+        timeline = _ConnectorTimeline()
+        if beside == "older-closed-thread":
+            timeline.thread("PRRT_old", "**P1** older defect, closed", commit_sha=BOT_STATE_OLD, resolved=True)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        assert outcome["status"] == "bot_findings_pending", outcome
+        assert outcome["errors"] == [
+            f"{commit_mod.BOT_REVIEW_LOGIN} reports findings in {BOT_STATE_HEAD[:8]} that GitHub "
+            "does not show; nothing it found in this commit can be repaired yet"]
+        assert outcome["bot_findings"] == []
+        assert landing.remediation == [] and landing.merged == [] and timeline.requests == []
+
+    @pytest.mark.parametrize("answer", ["findings", "no-findings", "none"])
+    def test_older_point_first_look_closed_thread_of_the_head_beside_an_outdated_thread(
+        self, tmp_path, monkeypatch, answer,
+    ):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_outdated", "**P2** older point", commit_sha=BOT_STATE_OLD)
+        _outdated(timeline, "PRRT_outdated")
+        timeline.thread("PRRT_closed", "**P2** settled by a person", commit_sha=BOT_STATE_HEAD, resolved=True)
+        if answer != "none":
+            timeline.status(BOT_STATE_HEAD, "completed", findings=answer == "findings")
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+
+        outcome = landing.run()
+
+        if answer == "findings":
+            # A repair round begins with the open outdated thread; GitHub
+            # shows something the bot wrote on the head.
+            assert outcome.get("repair_round_entered"), outcome
+            [(findings, kwargs)] = landing.remediation
+            assert [finding["thread_id"] for finding in findings] == ["PRRT_outdated"]
+            assert kwargs["findings_not_shown_on_head"] is False
+            assert landing.merged == []
+        else:
+            # An outdated thread is no finding with an answer of no findings,
+            # nor without an answer (dev's look, its request and short wait).
+            assert outcome["status"] == "success", outcome
+            assert landing.remediation == []
+            assert landing.merged == ([30.0] if answer == "no-findings"
+                                      else [float(commit_mod.BOT_REVIEW_WAIT_SECONDS)])
+
+    # ── NOTED ANSWER: an unreadable continuation record ends the look ───
+
+    @pytest.mark.parametrize("record", ["read-error", "not-json", "not-an-object", "missing", "no-note"])
+    def test_noted_answer_first_look_reads_the_continuation_record_strictly(
+        self, tmp_path, monkeypatch, record,
+    ):
+        timeline = _ConnectorTimeline()
+        # The head's review runs and never completes, so the look ends with
+        # what an earlier start noted about the head.
+        timeline.status(BOT_STATE_HEAD, "running")
+        landing = _BotStateLanding(tmp_path, monkeypatch, timeline)
+        timeline.at(100, lambda: _spoil_continuation(landing.continuation, record, head=BOT_STATE_HEAD))
+
+        outcome = landing.run()
+
+        assert landing.remediation == [] and timeline.requests == []
+        if record in ("read-error", "not-json", "not-an-object"):
+            assert outcome["status"] == "error", outcome
+            assert outcome["errors"][0].startswith("Bot review answer could not be noted: the continuation record ")
+            assert landing.merged == []
+        else:
+            # Nothing noted: dev's course after the wait, as before.
+            assert outcome["status"] == "success", outcome
+            assert landing.merged == [float(commit_mod.BOT_STATE_WAIT_SECONDS)]
+
+    @pytest.mark.parametrize("record", ["read-error", "not-json", "not-an-object", "missing", "no-note"])
+    def test_noted_answer_repair_round_look_reads_the_continuation_record_strictly(
+        self, tmp_path, monkeypatch, record,
+    ):
+        timeline = _ConnectorTimeline()
+        timeline.thread("PRRT_first", "**P1** first defect", commit_sha=BOT_STATE_HEAD)
+        timeline.status(BOT_STATE_HEAD, "completed", findings=True)
+
+        def push():
+            # The repair commit's review runs from the round's look on and
+            # never completes.
+            timeline.status(BOT_STATE_REPAIRED, "running")
+
+        lane = _BotStateRepairRound(tmp_path, monkeypatch, timeline, pushed=BOT_STATE_REPAIRED,
+                                    edits=[True], on_push=push)
+        findings = lane.findings()
+        timeline.at(100, lambda: _spoil_continuation(lane.continuation, record, head=BOT_STATE_REPAIRED))
+
+        outcome = lane.run(findings)
+
+        assert timeline.requests == []
+        if record in ("read-error", "not-json", "not-an-object"):
+            assert outcome["status"] == "error", outcome
+            assert outcome["errors"][0].startswith("Bot review answer could not be noted: the continuation record ")
+            assert outcome["remediation_rounds_attempted"] == 1
+        else:
+            # Nothing noted: the round goes on as before after a wait without
+            # an answer; nothing about the repair commit proves the finding.
+            assert outcome is None
+            assert any("review wait failed after round 1" in line for line in lane.log)
 
     def test_post_commit_ignores_outdated_prior_cycle_bot_threads(
         self, tmp_path, monkeypatch, isolated_pr_lifecycle,
@@ -11845,7 +12026,8 @@ class TestCommitContinuationAndBotFreshness:
         monkeypatch.setattr(commit_mod, "_has_recorded_current_head_bot_request", lambda *args, **kwargs: False)
         monkeypatch.setattr(commit_mod, "_has_fresh_connector_review", lambda pr_data, head_sha: True)
 
-        def clear_findings(pr_data, head_sha, *, result, pr_number, classify_quota=False):
+        def clear_findings(pr_data, head_sha, *, result, pr_number, classify_quota=False,
+                           answer_has_findings=False):
             assert classify_quota is False
             return {"outcome": "clear"}
 
