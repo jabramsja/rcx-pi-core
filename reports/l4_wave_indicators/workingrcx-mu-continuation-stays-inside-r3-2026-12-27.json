@@ -1,0 +1,25 @@
+{
+  "wave_id": "workingrcx-mu-continuation-stays-inside-r3-2026-12-27",
+  "repeat_run_speedup_ratio": 0.818647,
+  "parity_diff_count": 3,
+  "net_host_semantic_delta": 0,
+  "step_growth_slope": 0.304081,
+  "repeat_run_raw_seconds": [
+    0.248935,
+    0.304081
+  ],
+  "step_growth_points": [
+    {
+      "step": 1,
+      "elapsed_seconds": 0.248935
+    },
+    {
+      "step": 2,
+      "elapsed_seconds": 0.553016
+    }
+  ],
+  "parity_diff_source": "tools/checks/check_js_debt.sh",
+  "collection_timestamp_utc": "2026-12-27T11:36:58Z",
+  "collector_version": "2.3.0",
+  "comparison_commit": "7124d727a5c016a135606866503828b919b85459"
+}

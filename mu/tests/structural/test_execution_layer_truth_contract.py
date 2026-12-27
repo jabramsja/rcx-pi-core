@@ -345,3 +345,95 @@ class TestD005Stage0Contract:
         for projections, input_value, expected in vectors:
             result = step(projections, input_value)
             assert result == expected, f"step() failed: {result} != {expected}"
+
+
+# ===========================================================================
+# TestContinuationResumeParity — one program and input in both hosts
+# ===========================================================================
+
+class TestContinuationResumeParity:
+    """A changed public resume is refused alike by step_kernel_mu and stepKernel."""
+
+    def test_changed_public_resume_refused_and_untouched_run_alike_in_both_hosts(self):
+        """The input's value replaced in the state after the first step.
+
+        Python step_kernel_mu and JS stepKernel make the same continuation
+        after the first step. Both refuse a public resume of it once the
+        input's value inside its state has been replaced, and the untouched
+        run has the same result and number of steps in both. Both hosts do so
+        on dev already; this keeps the two hosts alike.
+        """
+        import json
+        import subprocess
+        from copy import deepcopy
+
+        from rcx_pi.selfhost.step_mu import step_kernel_mu
+        from tests.parity.test_coinduction_prefix_parity import JS_KERNEL_SETUP
+
+        projections = [
+            {"id": "probe.miss", "pattern": {"x": "other"}, "body": {"x": "unused"}},
+            {"id": "probe.apply", "pattern": {"x": {"var": "v"}}, "body": {"y": {"var": "v"}}},
+        ]
+        initial = {"x": "alpha"}
+        py_meta = step_kernel_mu(projections, initial, return_meta=True)
+        py_first = step_kernel_mu(projections, initial, return_packet=True)
+        assert py_first["kind"] == "continuation"
+
+        changed = deepcopy(py_first["continuation"])
+        replaced = 0
+        pending = [changed["kernel_state"]]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                entries = list(node.items())
+            elif isinstance(node, list):
+                entries = list(enumerate(node))
+            else:
+                continue
+            for key, value in entries:
+                if value == initial["x"]:
+                    node[key] = "beta"
+                    replaced += 1
+                else:
+                    pending.append(value)
+        assert replaced >= 1
+        with pytest.raises(ValueError) as py_refusal:
+            step_kernel_mu(
+                projections, initial, return_packet=True, continuation_state=changed,
+            )
+        assert str(py_refusal.value) == (
+            "SECURITY: continuation_state kernel_state is not bound to supplied projections/input"
+        )
+
+        script = JS_KERNEL_SETUP + r"""
+const { stepKernel } = require('./mu/host/js/engine/kernel');
+const request = muCopy(JSON.parse(fs.readFileSync(0, 'utf8')), true, 'resume parity request');
+const options = {validationMode: 'domain', maxSteps: 10000, vmConfig};
+const meta = stepKernel(kernel, request.input, request.projections, {...options, returnMeta: true});
+const first = stepKernel(kernel, request.input, request.projections, {...options, returnPacket: true});
+let refusal = null;
+try {
+  stepKernel(kernel, request.input, request.projections,
+             {...options, returnPacket: true, continuationState: request.changed});
+} catch (error) {
+  refusal = error.message;
+}
+console.log(JSON.stringify({meta, first, refusal}));
+"""
+        process = subprocess.run(
+            ["node", "-e", script], cwd=REPO_ROOT, text=True, capture_output=True,
+            input=json.dumps({"projections": projections, "input": initial, "changed": changed}),
+            timeout=60,
+        )
+        assert process.returncode == 0, process.stderr
+        js = json.loads(process.stdout)
+        # Both hosts make the same continuation after the first step ...
+        assert js["first"] == json.loads(json.dumps(py_first))
+        # ... both refuse the public resume in which its input value was replaced ...
+        assert js["refusal"] == (
+            "SECURITY: continuationState kernel_state is not bound to supplied projections/input"
+        )
+        # ... and the untouched run has the same result and number of steps in both.
+        assert js["meta"] == py_meta
+        assert py_meta["output"] == {"y": "alpha"}
+        assert py_meta["steps_used"] == 39

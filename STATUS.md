@@ -161,8 +161,10 @@ canonical StructuralNumbers inputs. The execution-layer contract requires real
 alternating progress and loss of the result when `co_prefix.emit` is removed.
 This is finite kernel-trace evidence; it does not establish engine observer
 events, infinite productivity, bisimulation or full Coinduction/L4 completion.
-R10 retains R9's paired 1000-step substitution replay bound, immutable VM
-snapshots and private proof identity. Data-only canonical-content pins replace
+R10 retains R9's paired 1000-step substitution replay bound and immutable VM
+snapshots. The private proof compares identities only, so it now counts only
+between two steps of the JS kernel module's own drivers, and no packet that
+leaves that module holds it. Data-only canonical-content pins replace
 four forbidden engine imports; compiler reconstruction and per-slot content/pin
 mutation controls ground those pins in actual artifacts. Public continuations
 and custom configurations retain binding replay and original VM-order rejection.

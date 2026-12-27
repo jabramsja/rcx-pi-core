@@ -89,6 +89,9 @@ const _vmConfigTrust = {
   },
   makeStepKernelCoreRunner(vmConfig) {
     const trustedVmConfig = this.validate(vmConfig);
+    // The runner hands out finished runs only. A continuation that a caller
+    // hands in gets every check of a public resume (no proof); the private
+    // proofs of this module's own steps never leave the loop below.
     return function stepKernelCoreRunner(
       kernelProjections,
       kernelInput,
@@ -96,10 +99,9 @@ const _vmConfigTrust = {
       validator,
       maxSteps,
       kernelFuel = undefined,
-      continuationState = null,
-      continuationProof = null
+      continuationState = null
     ) {
-      return _stepKernelCore(
+      let packet = _stepKernelCore(
         kernelProjections,
         kernelInput,
         domainInput,
@@ -108,9 +110,30 @@ const _vmConfigTrust = {
         trustedVmConfig,
         kernelFuel,
         continuationState,
-        continuationProof,
+        null,
         _VM_CONFIG_TRUST_TOKEN
       );
+      // BOUNDARY: kernel-module driver over explicit Mu continuation data; each
+      // continuation and its proof stay inside this module between two steps.
+      while (packet.kind === 'continuation') {
+        packet = _stepKernelCore(
+          kernelProjections,
+          kernelInput,
+          domainInput,
+          validator,
+          maxSteps,
+          trustedVmConfig,
+          undefined,
+          packet.continuation,
+          packet.continuationProof,
+          _VM_CONFIG_TRUST_TOKEN
+        );
+      }
+      return {
+        kind: packet.kind,
+        result: packet.result,
+        continuation: packet.continuation,
+      };
     };
   },
 };
@@ -345,8 +368,13 @@ function _stepKernelCore(kernelProjections, kernelInput, domainInput, validator,
     }
     // SECURITY: continuation data owns progress, not projection authority.
     // Bind resume to the current call's supplied input/projection cursor before
-    // stepping the embedded Mu kernel state.
+    // stepping the embedded Mu kernel state. A private proof counts only on a
+    // call that carries the module-private VM-config trust token: only this
+    // module's own drivers pass it, and they pass a proof only together with
+    // the continuation that the previous step returned to them. A continuation
+    // that a caller has held gets every check of a public resume.
     const proofTokenOk =
+      vmConfigTrusted &&
       continuationProof !== null &&
       typeof continuationProof === 'object' &&
       !Array.isArray(continuationProof) &&
@@ -2184,6 +2212,15 @@ function _stepKernelCore(kernelProjections, kernelInput, domainInput, validator,
       ['error', null],
     ])],
   ]);
+  if (!vmConfigTrusted) {
+    // A packet for a caller outside this module holds kind, result and
+    // continuation only, as Python's does.
+    return {
+      kind: 'continuation',
+      result: null,
+      continuation,
+    };
+  }
   return {
     kind: 'continuation',
     result: null,
@@ -2664,7 +2701,9 @@ module.exports = {
   SN_ZERO,
   SN_ONE,
   SN_PROJECTION_STEP_LIMIT,
-  // Internal: exported for pipeline.js canonical kernel step
+  // Internal: single-step transition; its packets for callers outside this
+  // module hold kind, result and continuation only. pipeline.js runs the
+  // kernel through _vmConfigTrust.makeStepKernelCoreRunner.
   _stepKernelCore,
   _vmConfigTrust,
   // P7-d: exported for shadow mode control and testing
