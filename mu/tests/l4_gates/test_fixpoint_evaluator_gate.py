@@ -375,12 +375,21 @@ def python_run(case):
 
 
 def start_js(initial, omit, max_calls):
+    request = json.dumps({"initial": initial, "omit": list(omit), "max_calls": max_calls})
     process = subprocess.Popen(
         ["node", "-e", JS_EVALUATOR], cwd=REPO_ROOT, text=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
-    process.stdin.write(json.dumps({"initial": initial, "omit": list(omit), "max_calls": max_calls}))
-    process.stdin.close()
+    # The request goes in now, so node computes while Python does. The pipe
+    # leaves the process first: communicate() flushes a stdin the process still
+    # holds, and before Python 3.13 that flush raises ValueError once the pipe
+    # is closed. communicate() then reads only node's stdout and stderr.
+    stdin, process.stdin = process.stdin, None
+    try:
+        with stdin:
+            stdin.write(request)
+    except BrokenPipeError:
+        pass  # As in communicate(): node ended before reading; finish_js says why.
     return process
 
 
