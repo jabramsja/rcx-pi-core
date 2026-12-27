@@ -3263,3 +3263,787 @@ console.log(JSON.stringify({ found, error }));
         assert js_required == py_required, (
             f"Required field mismatch: JS={js_required}, Python={py_required}"
         )
+
+
+# -- Continuation custody: a continuation that has been outside kernel.js --
+#
+# A caller that holds a continuation can change it in place and hand it back.
+# Such a continuation gets every check of a public resume, whatever else the
+# caller hands in with it; the checks left out between two steps are left out
+# only while kernel.js itself has held the continuation since the step that
+# made it. Two domain projections; the CUSTODY_DEV_* values are dev's results.
+
+CUSTODY_REQUEST = {
+    "projections": [
+        {"id": "probe.miss", "pattern": {"x": "other"}, "body": {"x": "unused"}},
+        {"id": "probe.apply", "pattern": {"x": {"var": "v"}}, "body": {"y": {"var": "v"}}},
+    ],
+    "input": {"x": "alpha"},
+    "other_input": {"x": "beta"},
+    "stall_input": {"z": "alpha"},
+    "changed_after_steps": [1, 5],
+}
+CUSTODY_WAYS = tuple(
+    (mode, config)
+    for mode in ("domain", "algorithm_runtime")
+    for config in ("canonical", "custom", "none")
+)
+CUSTODY_CHANGES = ("other_state", "value_in_place")
+CUSTODY_HAND_PROOFS = ("dev_fields_lookalike_token", "plain_true", "text")
+CUSTODY_PACKET_KEYS = sorted(PACKET_FIELDS)
+CUSTODY_PUBLIC_RESUME_ERROR = (
+    "SECURITY: continuationState kernel_state is not bound to supplied projections/input"
+)
+CUSTODY_OTHER_OUTPUT = {"y": "beta"}
+CUSTODY_DEV_RUN = {
+    "output": {"y": "alpha"}, "stall": False, "termination_reason": "projection_applied",
+    "steps_used": 39, "max_steps": 10000,
+}
+CUSTODY_DEV_LEGACY = {
+    "result": {
+        "_type": "dict", "head": {"head": "y", "tail": {"head": "alpha", "tail": None}},
+        "tail": None,
+    },
+    "steps": 39, "stalled": False, "trace": [],
+}
+CUSTODY_DEV_WATCHDOG = {
+    "output": {"x": "alpha"}, "stall": True, "termination_reason": "max_steps_exhausted",
+    "steps_used": 5, "max_steps": 5,
+}
+CUSTODY_DEV_FUEL = {
+    "output": {"x": "alpha"}, "stall": True, "termination_reason": "fuel_exhausted",
+    "steps_used": 3, "max_steps": 10000,
+    "fuel_supplied": True, "fuel_remaining": None, "fuel_exhausted": True,
+}
+CUSTODY_DEV_STALL = {
+    "output": {"z": "alpha"}, "stall": True, "termination_reason": "kernel_stall",
+    "steps_used": 13, "max_steps": 10000,
+    "undefined_motif": {
+        "_undefined": True, "op": "kernel",
+        "lhs_hash": "24f0e7ce5c21ecdcbec48da74613acf9845e9402298d42bdd944d1d8ff979dab",
+        "rhs_hash": None, "cause": "no_matching_projection", "details": None,
+    },
+}
+
+
+def _custody_trace(*entries):
+    """Linked runStructural trace from (step numeral, state, projection, extra)."""
+    trace = None
+    for step_numeral, state, projection, extra in reversed(entries):
+        trace = {
+            "head": {"step": {"_num": step_numeral}, "state": state,
+                     "projection": projection, **extra},
+            "tail": trace,
+        }
+    return trace
+
+
+CUSTODY_DEV_STRUCTURAL = {
+    "run": {
+        "result": {"y": "alpha"}, "stall": True, "steps": 2,
+        "trace": _custody_trace(
+            (None, {"x": "alpha"}, "probe.apply", {}),
+            ({"xH": None}, {"y": "alpha"}, None, {}),
+            ({"xO": {"xH": None}}, {"y": "alpha"}, None, {"stall": True}),
+        ),
+    },
+    "watchdog": {
+        "result": {"y": "alpha"}, "stall": False, "steps": 1,
+        "trace": _custody_trace(
+            (None, {"x": "alpha"}, "probe.apply", {}),
+            ({"xH": None}, {"y": "alpha"}, None, {"max_steps": True}),
+        ),
+    },
+    "stall": {
+        "result": {"z": "alpha"}, "stall": True, "steps": 1,
+        "trace": _custody_trace(
+            (None, {"z": "alpha"}, None, {}),
+            ({"xH": None}, {"z": "alpha"}, None, {"stall": True}),
+        ),
+    },
+}
+
+CUSTODY_JS_SETUP = r"""
+// Custody harness: the real kernel module with the verified substrate seeds and
+// canonical compiled bundles of JS_KERNEL_SETUP; no replacement evaluator.
+const kernelModule = require('./mu/host/js/engine/kernel');
+const { runAlgorithmWithBridge } = require('./mu/host/js/engine/pipeline');
+const {
+  validateNoKernelReservedFields, validateAlgorithmRuntimeFields,
+} = require('./mu/host/js/core/security');
+const { normalize, normalizeProjection, listToLinked } = require('./mu/host/js/core/normalize');
+const muContainers = require('./mu/host/js/core/container_factory');
+const request = muCopy(JSON.parse(fs.readFileSync(0, 'utf8')), true, 'custody request');
+const projections = request.projections;
+const CONFIGS = {
+  canonical: vmConfig,
+  custom: {...vmConfig, matchBundle: {...vmConfig.matchBundle, note: 'noncanonical custody control'}},
+  none: null,
+};
+const VALIDATORS = {
+  domain: validateNoKernelReservedFields,
+  algorithm_runtime: validateAlgorithmRuntimeFields,
+};
+const WAYS = Object.keys(VALIDATORS).flatMap(mode => Object.keys(CONFIGS).map(config => [mode, config]));
+function kernelInputFor(input) {
+  // The kernel input that stepKernel and runAlgorithmWithBridge build for input.
+  const kernelDomainProjs = projections.map(normalizeProjection).map(proj => muContainers.record([
+    ['pattern', proj.pattern],
+    ['body', proj.body],
+  ]));
+  return muContainers.record([
+    ['_step', normalize(input)],
+    ['_projs', listToLinked(kernelDomainProjs)],
+  ]);
+}
+function publicOptions(mode, config, extra) {
+  const options = {validationMode: mode, maxSteps: 10000, ...extra};
+  if (CONFIGS[config] !== null) {
+    options.vmConfig = CONFIGS[config];
+  }
+  return options;
+}
+function coreStep(mode, config, kernelInput, input, continuation, proof, maxSteps = 10000) {
+  return kernelModule._stepKernelCore(
+    kernel, kernelInput, input, VALIDATORS[mode], maxSteps, CONFIGS[config],
+    undefined, continuation, proof);
+}
+function runToEnd(kernelExports, mode, config, input, maxSteps = 10000, fuel = undefined) {
+  // Drive the runner the way runAlgorithmWithBridge drove it on dev: while it
+  // hands out a continuation, hand back everything the packet held.
+  const run = kernelExports._vmConfigTrust.makeStepKernelCoreRunner(CONFIGS[config]);
+  const kernelInput = kernelInputFor(input);
+  let packet = run(kernel, kernelInput, input, VALIDATORS[mode], maxSteps, fuel);
+  while (packet.kind === 'continuation') {
+    packet = run(kernel, kernelInput, input, VALIDATORS[mode], maxSteps, undefined,
+                 packet.continuation, packet.continuationProof);
+  }
+  return packet;
+}
+function untouchedStates(mode, config, input) {
+  // The kernel state after each step of an untouched run of input.
+  const kernelInput = kernelInputFor(input);
+  const states = [];
+  let packet = coreStep(mode, config, kernelInput, input, null, null);
+  while (packet.kind === 'continuation') {
+    states.push(packet.continuation.kernel_state);
+    packet = coreStep(mode, config, kernelInput, input, packet.continuation,
+                      packet.continuationProof);
+  }
+  return {states, output: packet.result.output};
+}
+function sharedNodes(value, other) {
+  // How many objects are reachable from both value and other.
+  const reachable = root => {
+    const seen = new Set();
+    const pending = [root];
+    while (pending.length > 0) {
+      const node = pending.pop();
+      if (node !== null && typeof node === 'object' && !seen.has(node)) {
+        seen.add(node);
+        for (const key of Object.keys(node)) {
+          pending.push(node[key]);
+        }
+      }
+    }
+    return seen;
+  };
+  const fromOther = reachable(other);
+  return [...reachable(value)].filter(node => fromOther.has(node)).length;
+}
+const CHANGES = {
+  // (a) the kernel state of the other input after the same number of steps.
+  other_state(continuation, steps, other) {
+    assert.notDeepStrictEqual(continuation.kernel_state, other.states[steps - 1]);
+    continuation.kernel_state = other.states[steps - 1];
+    return 1;
+  },
+  // (b) the input's own value replaced in place inside the state. Without a VM
+  // configuration the state shares nodes with the caller's kernelInput; there
+  // the state is copied first, so that the change stays a change of the
+  // continuation and the caller's own input stays as handed in.
+  value_in_place(continuation, steps, other, kernelInput) {
+    if (sharedNodes(continuation.kernel_state, kernelInput) > 0) {
+      continuation.kernel_state = muCopy(continuation.kernel_state, true, 'unshared kernel state');
+      assert.strictEqual(sharedNodes(continuation.kernel_state, kernelInput), 0);
+    }
+    let sites = 0;
+    const pending = [continuation.kernel_state];
+    while (pending.length > 0) {
+      const node = pending.pop();
+      if (node !== null && typeof node === 'object') {
+        for (const key of Object.keys(node)) {
+          if (node[key] === request.input.x) {
+            node[key] = request.other_input.x;
+            sites += 1;
+          } else {
+            pending.push(node[key]);
+          }
+        }
+      }
+    }
+    return sites;
+  },
+};
+const HAND_PROOFS = {
+  // (c) dev's proof fields next to the changed continuation, with a token of the same shape.
+  dev_fields_lookalike_token: (continuation, kernelInput, config) => Object.freeze({
+    _token: Object.freeze({tag: 'kernel_continuation_proof_token'}),
+    continuation,
+    domainInput: request.input,
+    normalizedInput: kernelInput._step,
+    projectionAuthority: kernelInput._projs,
+    watchdogCap: 10000,
+    vmConfig: CONFIGS[config],
+  }),
+  plain_true: () => true,
+  text: () => 'kernel_continuation_proof_token',
+};
+function callerData(kernelInput) {
+  return JSON.stringify([request.input, kernelInput]);
+}
+function publicResumeError(mode, config, continuation) {
+  // What dev's public resume (stepKernel continuationState) gets for this continuation.
+  try {
+    kernelModule.stepKernel(kernel, request.input, projections, publicOptions(mode, config, {
+      returnPacket: true,
+      continuationState: muCopy(continuation, true, 'public resume copy'),
+    }));
+    return null;
+  } catch (error) {
+    return error.message;
+  }
+}
+function changedThroughCore(mode, config, change, steps, other, handProof) {
+  const kernelInput = kernelInputFor(request.input);
+  const before = callerData(kernelInput);
+  const outcome = {calls: 0, changed_sites: 0, public_resume_error: null};
+  try {
+    let packet = coreStep(mode, config, kernelInput, request.input, null, null);
+    outcome.calls = 1;
+    while (packet.kind === 'continuation') {
+      let proof = packet.continuationProof;
+      if (outcome.calls === steps) {
+        outcome.changed_sites = CHANGES[change](packet.continuation, steps, other, kernelInput);
+        outcome.public_resume_error = publicResumeError(mode, config, packet.continuation);
+        if (handProof !== null) {
+          proof = HAND_PROOFS[handProof](packet.continuation, kernelInput, config);
+        }
+      }
+      // Hand back everything the packet held, or the hand-made proof of (c).
+      packet = coreStep(mode, config, kernelInput, request.input, packet.continuation, proof);
+      outcome.calls += 1;
+    }
+    outcome.output = packet.result.output;
+    outcome.steps_used = packet.result.steps_used;
+  } catch (error) {
+    outcome.refused_at_call = outcome.calls + 1;
+    outcome.error = error.message;
+  }
+  outcome.caller_data_unchanged = callerData(kernelInput) === before;
+  return outcome;
+}
+function packetShape(packet) {
+  return {
+    kind: packet.kind,
+    keys: Object.getOwnPropertyNames(packet).sort(),
+    symbols: Object.getOwnPropertySymbols(packet).length,
+  };
+}
+"""
+
+
+def _run_custody_js(body: str) -> dict:
+    from tests.parity.test_coinduction_prefix_parity import JS_KERNEL_SETUP
+
+    process = subprocess.run(
+        ["node", "-e", JS_KERNEL_SETUP + CUSTODY_JS_SETUP + body],
+        cwd=REPO_ROOT, text=True, capture_output=True,
+        input=json.dumps(CUSTODY_REQUEST), timeout=60,
+    )
+    assert process.returncode == 0, process.stderr
+    return json.loads(process.stdout)
+
+
+class TestContinuationCustodyJS:
+    """A continuation that has been outside kernel.js gets every public-resume check."""
+
+    def test_runner_hands_out_no_continuation_and_returns_input_own_result(self):
+        """(a)/(b) through the runner that runAlgorithmWithBridge uses.
+
+        On dev the runner handed out continuations together with a private
+        proof. The other input's kernel state (a), or the other input's value
+        written into the state in place (b), handed back with everything the
+        packet held, returned the other input's result wherever dev left the
+        binding checks out (domain validation with the canonical bundles, and
+        algorithm validation). The runner now hands out no continuation: one
+        call returns the input's own terminal result.
+        """
+        actual = _run_custody_js(r"""
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  const other = untouchedStates(mode, config, request.other_input);
+  outcomes[`${mode}/${config}/other_output`] = other.output;
+  for (const change of Object.keys(CHANGES)) {
+    for (const steps of request.changed_after_steps) {
+      const run = kernelModule._vmConfigTrust.makeStepKernelCoreRunner(CONFIGS[config]);
+      const kernelInput = kernelInputFor(request.input);
+      const before = callerData(kernelInput);
+      const outcome = {handed_out: 0, changed_sites: 0};
+      try {
+        let packet = run(kernel, kernelInput, request.input, VALIDATORS[mode], 10000);
+        while (packet.kind === 'continuation') {
+          outcome.handed_out += 1;
+          if (outcome.handed_out === steps) {
+            outcome.changed_sites = CHANGES[change](packet.continuation, steps, other, kernelInput);
+          }
+          // Hand back everything the packet held.
+          packet = run(kernel, kernelInput, request.input, VALIDATORS[mode], 10000,
+                       undefined, packet.continuation, packet.continuationProof);
+        }
+        outcome.kind = packet.kind;
+        outcome.keys = Object.keys(packet).sort();
+        outcome.output = packet.result.output;
+        outcome.steps_used = packet.result.steps_used;
+      } catch (error) {
+        outcome.error = error.message;
+      }
+      outcome.caller_data_unchanged = callerData(kernelInput) === before;
+      outcomes[`${mode}/${config}/${change}/${steps}`] = outcome;
+    }
+  }
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected_keys = set()
+        for mode, config in CUSTODY_WAYS:
+            expected_keys.add(f"{mode}/{config}/other_output")
+            assert actual[f"{mode}/{config}/other_output"] == CUSTODY_OTHER_OUTPUT
+            for change in CUSTODY_CHANGES:
+                for steps in CUSTODY_REQUEST["changed_after_steps"]:
+                    key = f"{mode}/{config}/{change}/{steps}"
+                    expected_keys.add(key)
+                    # Hands out none: the input's own result, never the other one.
+                    assert actual[key] == {
+                        "handed_out": 0,
+                        "changed_sites": 0,
+                        "kind": "terminal",
+                        "keys": CUSTODY_PACKET_KEYS,
+                        "output": CUSTODY_DEV_RUN["output"],
+                        "steps_used": CUSTODY_DEV_RUN["steps_used"],
+                        "caller_data_unchanged": True,
+                    }, key
+        assert set(actual) == expected_keys
+
+    def test_step_kernel_core_refuses_changed_continuation_like_public_resume(self):
+        """(a)/(b) through _stepKernelCore, which still hands out continuations.
+
+        On dev a continuation of algorithm validation, changed as in (a) or (b)
+        and handed back with everything the packet held, returned the other
+        input's result. It is now refused at the call that hands it back, with
+        the SECURITY error that a public resume of it gets on dev.
+        """
+        actual = _run_custody_js(r"""
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  const other = untouchedStates(mode, config, request.other_input);
+  outcomes[`${mode}/${config}/other_output`] = other.output;
+  for (const change of Object.keys(CHANGES)) {
+    for (const steps of request.changed_after_steps) {
+      outcomes[`${mode}/${config}/${change}/${steps}`] =
+        changedThroughCore(mode, config, change, steps, other, null);
+    }
+  }
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected_keys = set()
+        for mode, config in CUSTODY_WAYS:
+            expected_keys.add(f"{mode}/{config}/other_output")
+            assert actual[f"{mode}/{config}/other_output"] == CUSTODY_OTHER_OUTPUT
+            for change in CUSTODY_CHANGES:
+                for steps in CUSTODY_REQUEST["changed_after_steps"]:
+                    key = f"{mode}/{config}/{change}/{steps}"
+                    expected_keys.add(key)
+                    outcome = actual[key]
+                    assert outcome["changed_sites"] >= 1, (key, outcome)
+                    # Refused like a public resume, never another input's result.
+                    assert outcome == {
+                        "calls": steps,
+                        "changed_sites": outcome["changed_sites"],
+                        "public_resume_error": CUSTODY_PUBLIC_RESUME_ERROR,
+                        "refused_at_call": steps + 1,
+                        "error": CUSTODY_PUBLIC_RESUME_ERROR,
+                        "caller_data_unchanged": True,
+                    }, key
+        assert set(actual) == expected_keys
+
+    def test_step_kernel_core_refuses_hand_made_proofs_like_public_resume(self):
+        """(c) a hand-made proof next to the changed continuation of (a).
+
+        Dev's proof fields with a token of the same shape, a plain true, and a
+        text are each refused the way a public resume of the continuation is.
+        """
+        actual = _run_custody_js(r"""
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  const other = untouchedStates(mode, config, request.other_input);
+  for (const handProof of Object.keys(HAND_PROOFS)) {
+    for (const steps of request.changed_after_steps) {
+      outcomes[`${mode}/${config}/${handProof}/${steps}`] =
+        changedThroughCore(mode, config, 'other_state', steps, other, handProof);
+    }
+  }
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected_keys = set()
+        for mode, config in CUSTODY_WAYS:
+            for hand_proof in CUSTODY_HAND_PROOFS:
+                for steps in CUSTODY_REQUEST["changed_after_steps"]:
+                    key = f"{mode}/{config}/{hand_proof}/{steps}"
+                    expected_keys.add(key)
+                    assert actual[key] == {
+                        "calls": steps,
+                        "changed_sites": 1,
+                        "public_resume_error": CUSTODY_PUBLIC_RESUME_ERROR,
+                        "refused_at_call": steps + 1,
+                        "error": CUSTODY_PUBLIC_RESUME_ERROR,
+                        "caller_data_unchanged": True,
+                    }, key
+        assert set(actual) == expected_keys
+
+    def test_untouched_continuation_handed_back_step_by_step_reaches_dev_result(self):
+        """(d) untouched continuations handed back one step at a time.
+
+        Through _stepKernelCore (everything each packet held) and through
+        stepKernel public resumes, in both validation modes, the run reaches
+        dev's result in dev's number of steps.
+        """
+        actual = _run_custody_js(r"""
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  const kernelInput = kernelInputFor(request.input);
+  let packet = coreStep(mode, config, kernelInput, request.input, null, null);
+  let calls = 1;
+  while (packet.kind === 'continuation') {
+    packet = coreStep(mode, config, kernelInput, request.input, packet.continuation,
+                      packet.continuationProof);
+    calls += 1;
+  }
+  outcomes[`_stepKernelCore/${mode}/${config}`] = {calls, result: packet.result};
+  let resumed = kernelModule.stepKernel(kernel, request.input, projections,
+                                        publicOptions(mode, config, {returnPacket: true}));
+  calls = 1;
+  while (resumed.kind === 'continuation') {
+    resumed = kernelModule.stepKernel(kernel, request.input, projections, publicOptions(
+      mode, config, {returnPacket: true, continuationState: resumed.continuation}));
+    calls += 1;
+  }
+  outcomes[`stepKernel/${mode}/${config}`] = {calls, result: resumed.result};
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected = {
+            f"{way}/{mode}/{config}": {
+                "calls": CUSTODY_DEV_RUN["steps_used"], "result": CUSTODY_DEV_RUN,
+            }
+            for way in ("_stepKernelCore", "stepKernel")
+            for mode, config in CUSTODY_WAYS
+        }
+        assert actual == expected
+
+    def test_untouched_runs_end_as_on_dev(self):
+        """(e) stepKernel, the runner, runStructural and runAlgorithmWithBridge."""
+        actual = _run_custody_js(r"""
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  outcomes[`stepKernel/meta/${mode}/${config}`] = kernelModule.stepKernel(
+    kernel, request.input, projections, publicOptions(mode, config, {returnMeta: true}));
+  outcomes[`stepKernel/legacy/${mode}/${config}`] = kernelModule.stepKernel(
+    kernel, request.input, projections, publicOptions(mode, config, {}));
+  outcomes[`runner/${mode}/${config}`] = runToEnd(kernelModule, mode, config, request.input);
+}
+for (const config of Object.keys(CONFIGS)) {
+  outcomes[`runStructural/${config}`] = runStructural(
+    kernel, projections, request.input, 4, CONFIGS[config]);
+  outcomes[`runAlgorithmWithBridge/${config}`] = runAlgorithmWithBridge(
+    kernel, request.input, projections, 200, CONFIGS[config]);
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected = {}
+        for mode, config in CUSTODY_WAYS:
+            expected[f"stepKernel/meta/{mode}/{config}"] = CUSTODY_DEV_RUN
+            expected[f"stepKernel/legacy/{mode}/{config}"] = CUSTODY_DEV_LEGACY
+            expected[f"runner/{mode}/{config}"] = {
+                "kind": "terminal", "result": CUSTODY_DEV_RUN, "continuation": None,
+            }
+        for config in ("canonical", "custom", "none"):
+            expected[f"runStructural/{config}"] = CUSTODY_DEV_STRUCTURAL["run"]
+            expected[f"runAlgorithmWithBridge/{config}"] = CUSTODY_DEV_RUN["output"]
+        assert actual == expected
+
+    def test_domain_validation_without_vm_config_replays_binding_between_own_steps(self):
+        """(e) replays of the binding between two steps of the kernel's own.
+
+        Counted the way test_internal_domain_continuations_do_not_replay_external_binding
+        counts them for canonical and custom bundles: domain validation without
+        a VM configuration replays the binding between its own steps, and the
+        runner's own steps keep dev's split by bundle.
+        """
+        actual = _run_custody_js(r"""
+const Module = require('module');
+const kernelPath = require.resolve('./mu/host/js/engine/kernel');
+let source = fs.readFileSync(kernelPath, 'utf8');
+const resumeAnchor = 'const kernelState = continuationState.kernel_state;';
+const replayAnchor = 'const projectionHashes = new Set();';
+assert.strictEqual(source.split(resumeAnchor).length, 2);
+assert.strictEqual(source.split(replayAnchor).length, 2);
+globalThis.custodyReplayProbe = {internalResumes: 0, internalReplays: 0, externalReplays: 0};
+source = source.replace(resumeAnchor, `
+  if (useDomainValidation && trustedContinuationProof) {
+    globalThis.custodyReplayProbe.internalResumes++;
+  }
+  ${resumeAnchor}`);
+source = source.replace(replayAnchor, `
+  globalThis.custodyReplayProbe[trustedContinuationProof ? 'internalReplays' : 'externalReplays']++;
+  ${replayAnchor}`);
+const instrumented = new Module(kernelPath, module);
+instrumented.filename = kernelPath;
+instrumented.paths = module.paths;
+instrumented._compile(source, kernelPath);
+assert.deepStrictEqual(Object.keys(instrumented.exports).sort(), Object.keys(kernelModule).sort());
+function counted(run) {
+  globalThis.custodyReplayProbe = {internalResumes: 0, internalReplays: 0, externalReplays: 0};
+  const value = run();
+  return {value, counts: {...globalThis.custodyReplayProbe}};
+}
+const outcomes = {
+  stepKernel_none: counted(() => instrumented.exports.stepKernel(
+    kernel, request.input, projections, publicOptions('domain', 'none', {returnMeta: true}))),
+  runStructural_none: counted(() => instrumented.exports.runStructural(
+    kernel, projections, request.input, 4, CONFIGS.none)),
+};
+for (const config of Object.keys(CONFIGS)) {
+  outcomes[`runner_${config}`] = counted(() => runToEnd(
+    instrumented.exports, 'domain', config, request.input));
+}
+console.log(JSON.stringify(outcomes));
+""")
+        compatibility = actual["stepKernel_none"]
+        assert compatibility["value"] == CUSTODY_DEV_RUN
+        assert compatibility["counts"]["internalResumes"] > 0
+        assert compatibility["counts"]["internalReplays"] > 0, compatibility
+        assert compatibility["counts"]["externalReplays"] == 0
+        trace = actual["runStructural_none"]
+        assert trace["value"] == CUSTODY_DEV_STRUCTURAL["run"]
+        assert trace["counts"]["internalResumes"] > 0
+        assert trace["counts"]["internalReplays"] > 0, trace
+        assert trace["counts"]["externalReplays"] == 0
+        for config, replays in (("canonical", False), ("custom", True), ("none", True)):
+            runner = actual[f"runner_{config}"]
+            assert runner["value"] == {
+                "kind": "terminal", "result": CUSTODY_DEV_RUN, "continuation": None,
+            }
+            assert runner["counts"]["internalResumes"] > 0, (config, runner)
+            assert (runner["counts"]["internalReplays"] > 0) is replays, (config, runner)
+            assert runner["counts"]["externalReplays"] == 0, (config, runner)
+
+    def test_watchdog_fuel_and_stall_endings_end_as_on_dev(self):
+        """(f) runs that end by the watchdog, by used-up fuel and by a stall."""
+        actual = _run_custody_js(r"""
+function fuel(count) {
+  let list = null;
+  for (let i = 0; i < count; i++) {
+    list = muContainers.record([['head', null], ['tail', list]]);
+  }
+  return list;
+}
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  outcomes[`stepKernel/watchdog/${mode}/${config}`] = kernelModule.stepKernel(
+    kernel, request.input, projections, publicOptions(mode, config, {returnMeta: true, maxSteps: 5}));
+  outcomes[`stepKernel/fuel/${mode}/${config}`] = kernelModule.stepKernel(
+    kernel, request.input, projections, publicOptions(mode, config, {returnMeta: true, kernelFuel: fuel(3)}));
+  outcomes[`stepKernel/stall/${mode}/${config}`] = kernelModule.stepKernel(
+    kernel, request.stall_input, projections, publicOptions(mode, config, {returnMeta: true}));
+  outcomes[`runner/watchdog/${mode}/${config}`] = runToEnd(
+    kernelModule, mode, config, request.input, 5);
+  outcomes[`runner/fuel/${mode}/${config}`] = runToEnd(
+    kernelModule, mode, config, request.input, 10000, fuel(3));
+  outcomes[`runner/stall/${mode}/${config}`] = runToEnd(
+    kernelModule, mode, config, request.stall_input);
+}
+for (const config of Object.keys(CONFIGS)) {
+  outcomes[`runStructural/watchdog/${config}`] = runStructural(
+    kernel, projections, request.input, 1, CONFIGS[config]);
+  outcomes[`runStructural/stall/${config}`] = runStructural(
+    kernel, projections, request.stall_input, 4, CONFIGS[config]);
+  outcomes[`runAlgorithmWithBridge/limit/${config}`] = runAlgorithmWithBridge(
+    kernel, request.input, projections, 0, CONFIGS[config]);
+  outcomes[`runAlgorithmWithBridge/stall/${config}`] = runAlgorithmWithBridge(
+    kernel, request.stall_input, projections, 200, CONFIGS[config]);
+}
+console.log(JSON.stringify(outcomes));
+""")
+        endings = {
+            "watchdog": CUSTODY_DEV_WATCHDOG,
+            "fuel": CUSTODY_DEV_FUEL,
+            "stall": CUSTODY_DEV_STALL,
+        }
+        expected = {}
+        for mode, config in CUSTODY_WAYS:
+            for ending, result in endings.items():
+                expected[f"stepKernel/{ending}/{mode}/{config}"] = result
+                expected[f"runner/{ending}/{mode}/{config}"] = {
+                    "kind": "terminal", "result": result, "continuation": None,
+                }
+        for config in ("canonical", "custom", "none"):
+            expected[f"runStructural/watchdog/{config}"] = CUSTODY_DEV_STRUCTURAL["watchdog"]
+            expected[f"runStructural/stall/{config}"] = CUSTODY_DEV_STRUCTURAL["stall"]
+            expected[f"runAlgorithmWithBridge/limit/{config}"] = CUSTODY_REQUEST["input"]
+            expected[f"runAlgorithmWithBridge/stall/{config}"] = CUSTODY_REQUEST["stall_input"]
+        assert actual == expected
+
+    def test_exported_packets_hold_kind_result_and_continuation_only(self):
+        """(g) packets of stepKernel, _stepKernelCore and the runner."""
+        actual = _run_custody_js(r"""
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  const kernelInput = kernelInputFor(request.input);
+  outcomes[`_stepKernelCore/continuation/${mode}/${config}`] = packetShape(
+    coreStep(mode, config, kernelInput, request.input, null, null));
+  outcomes[`_stepKernelCore/terminal/${mode}/${config}`] = packetShape(
+    coreStep(mode, config, kernelInput, request.input, null, null, 1));
+  const run = kernelModule._vmConfigTrust.makeStepKernelCoreRunner(CONFIGS[config]);
+  outcomes[`runner/terminal/${mode}/${config}`] = packetShape(run(
+    kernel, kernelInputFor(request.input), request.input, VALIDATORS[mode], 10000));
+  outcomes[`stepKernel/continuation/${mode}/${config}`] = packetShape(kernelModule.stepKernel(
+    kernel, request.input, projections, publicOptions(mode, config, {returnPacket: true})));
+  outcomes[`stepKernel/terminal/${mode}/${config}`] = packetShape(kernelModule.stepKernel(
+    kernel, request.input, projections, publicOptions(mode, config, {returnPacket: true, maxSteps: 1})));
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected = {}
+        for mode, config in CUSTODY_WAYS:
+            for export, kind in (
+                ("_stepKernelCore", "continuation"),
+                ("_stepKernelCore", "terminal"),
+                ("runner", "terminal"),
+                ("stepKernel", "continuation"),
+                ("stepKernel", "terminal"),
+            ):
+                expected[f"{export}/{kind}/{mode}/{config}"] = {
+                    "kind": kind, "keys": CUSTODY_PACKET_KEYS, "symbols": 0,
+                }
+        assert actual == expected
+
+    def test_runner_started_with_handed_out_continuation_refuses_change_like_public_resume(self):
+        """(i) the runner started with a continuation that _stepKernelCore handed out.
+
+        The continuation after the first and after the fifth step of
+        _stepKernelCore is the runner's argument, in both validation modes.
+        Changed as in (a) or (b), it is refused with the SECURITY error that a
+        public resume of it gets on dev; untouched, the run ends with dev's
+        result in dev's number of steps. Dev's runner did so when no proof came
+        with the continuation. The runner now does so whatever else the caller
+        hands in with it: nothing, everything the packet held, or a hand-made
+        proof; and it hands out no continuation of its own. A run that the
+        runner starts without a continuation is case (a), not this one.
+        """
+        actual = _run_custody_js(r"""
+const HANDED_IN = {
+  continuation_only: () => [],
+  everything_the_packet_held: handedOut => [handedOut.continuationProof],
+  hand_made_proof: (handedOut, kernelInput, config) => [
+    HAND_PROOFS.dev_fields_lookalike_token(handedOut.continuation, kernelInput, config),
+  ],
+};
+const outcomes = {};
+for (const [mode, config] of WAYS) {
+  const other = untouchedStates(mode, config, request.other_input);
+  for (const change of ['untouched', ...Object.keys(CHANGES)]) {
+    for (const steps of request.changed_after_steps) {
+      for (const handedIn of Object.keys(HANDED_IN)) {
+        const kernelInput = kernelInputFor(request.input);
+        const before = callerData(kernelInput);
+        const outcome = {changed_sites: 0, runner_handed_out: 0};
+        // The continuation that _stepKernelCore hands out after its first or fifth step.
+        let handedOut = coreStep(mode, config, kernelInput, request.input, null, null);
+        for (let call = 1; call < steps; call++) {
+          handedOut = coreStep(mode, config, kernelInput, request.input,
+                               handedOut.continuation, handedOut.continuationProof);
+        }
+        outcome.start_kind = handedOut.kind;
+        outcome.start_steps_used = handedOut.continuation.steps_used;
+        if (change !== 'untouched') {
+          outcome.changed_sites = CHANGES[change](handedOut.continuation, steps, other, kernelInput);
+        }
+        outcome.public_resume_error = publicResumeError(mode, config, handedOut.continuation);
+        const run = kernelModule._vmConfigTrust.makeStepKernelCoreRunner(CONFIGS[config]);
+        try {
+          // The continuation is the runner's argument, with what HANDED_IN names.
+          let packet = run(kernel, kernelInput, request.input, VALIDATORS[mode], 10000,
+                           undefined, handedOut.continuation,
+                           ...HANDED_IN[handedIn](handedOut, kernelInput, config));
+          // Drive it the way runAlgorithmWithBridge drove the runner on dev.
+          while (packet.kind === 'continuation') {
+            outcome.runner_handed_out += 1;
+            packet = run(kernel, kernelInput, request.input, VALIDATORS[mode], 10000,
+                         undefined, packet.continuation, packet.continuationProof);
+          }
+          outcome.kind = packet.kind;
+          outcome.keys = Object.keys(packet).sort();
+          outcome.result = packet.result;
+        } catch (error) {
+          outcome.error = error.message;
+        }
+        outcome.caller_data_unchanged = callerData(kernelInput) === before;
+        outcomes[`${mode}/${config}/${change}/${steps}/${handedIn}`] = outcome;
+      }
+    }
+  }
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expected_keys = set()
+        for mode, config in CUSTODY_WAYS:
+            for change in ("untouched", *CUSTODY_CHANGES):
+                for steps in CUSTODY_REQUEST["changed_after_steps"]:
+                    for handed_in in (
+                        "continuation_only", "everything_the_packet_held", "hand_made_proof",
+                    ):
+                        key = f"{mode}/{config}/{change}/{steps}/{handed_in}"
+                        expected_keys.add(key)
+                        outcome = actual[key]
+                        started = {
+                            "start_kind": "continuation",
+                            "start_steps_used": steps,
+                            "runner_handed_out": 0,
+                            "caller_data_unchanged": True,
+                        }
+                        if change == "untouched":
+                            # Dev's result in dev's number of steps.
+                            assert outcome == {
+                                **started,
+                                "changed_sites": 0,
+                                "public_resume_error": None,
+                                "kind": "terminal",
+                                "keys": CUSTODY_PACKET_KEYS,
+                                "result": CUSTODY_DEV_RUN,
+                            }, key
+                            continue
+                        if change == "other_state":
+                            assert outcome["changed_sites"] == 1, (key, outcome)
+                        else:
+                            assert outcome["changed_sites"] >= 1, (key, outcome)
+                        # Refused like a public resume, never another input's result.
+                        assert outcome == {
+                            **started,
+                            "changed_sites": outcome["changed_sites"],
+                            "public_resume_error": CUSTODY_PUBLIC_RESUME_ERROR,
+                            "error": CUSTODY_PUBLIC_RESUME_ERROR,
+                        }, key
+        assert set(actual) == expected_keys

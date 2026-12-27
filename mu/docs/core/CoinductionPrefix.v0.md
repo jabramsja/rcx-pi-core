@@ -277,24 +277,32 @@ R2's full vector attempt subsequently exceeded 900 seconds on `missing_payload`
 and `finite_open_tail`. Its diagnosis found domain binding replay on every
 private internal continuation, including all registered domain projections.
 R3 avoided that repeated work using the private continuation proof; R8 carried
-that implementation. The proof binds continuation identity, input, normalized
-input, projection authority and watchdog, but did not establish the semantics
-of caller-supplied VM slots. R8's existing VM-order selector reproduced a
-failure: three configurations that previously raised the original binding
-SECURITY error were accepted. A private origin alone was insufficient.
+that implementation. The proof compares the continuation, input, normalized
+input and projection authority by identity, and the watchdog, but did not
+establish the semantics of caller-supplied VM slots. R8's existing VM-order
+selector reproduced a failure: three configurations that previously raised the
+original binding SECURITY error were accepted. A private origin alone was
+insufficient.
 
 R9 retains the shortcut only when the immutable VM snapshot has full content
 hashes equal to the existing checked-in compiled kernel, bridge (if supplied),
 match and substitution bundles in their respective slots. Hashing uses the
 existing Mu copy/hash boundary and compiler artifacts, not bundle IDs or
-caller-supplied source-digest labels. The private continuation proof also binds
-that exact snapshot identity. Canonical core and bridge configurations retain
-finite progress without replaying every projection on every internal step.
-Other structurally valid configurations retain the existing binding replay,
-including its original errors, stall outcomes and watchdog behavior. With no
-VM configuration, domain replay is also retained. Public packets omit private
-proof; external continuations always replay binding. No new trusted export,
-semantic algorithm, domain policy or host authority site is added.
+caller-supplied source-digest labels. The private continuation proof also
+compares that exact snapshot by identity. An identity comparison does not
+notice a change made in place, so the proof counts only between two steps of
+the kernel module's own drivers (`stepKernel`, `runStructural`, and the runner
+that `runAlgorithmWithBridge` uses, which drives its own continuations), and
+they pass it only with the continuation that the previous step returned to
+them. Canonical core and bridge configurations retain finite progress without
+replaying every projection on every internal step. Other structurally valid
+configurations retain the existing binding replay, including its original
+errors, stall outcomes and watchdog behavior. With no VM configuration, domain
+replay is also retained. No packet that leaves the kernel module holds the
+proof: each holds kind, result and continuation, as Python's does, and a
+continuation that a caller has held gets every check of a public resume,
+whatever else is handed in with it. No new trusted export, semantic algorithm,
+domain policy or host authority site is added.
 
 `test_internal_domain_continuations_do_not_replay_external_binding` instruments
 only counters in a disposable copy of the real kernel module. It requires

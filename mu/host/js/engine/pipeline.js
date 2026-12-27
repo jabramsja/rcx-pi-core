@@ -142,26 +142,15 @@ function runAlgorithmWithBridge(allProjs, input, domainProjs, maxSteps, vmConfig
       ['_step', normalizedInput],
       ['_projs', linkedProjs],
     ]);
-    // BOUNDARY: algorithm harness drives explicit kernel continuation values.
-    let packet = runStepKernelCore(
+    // BOUNDARY: algorithm harness takes the kernel's terminal packet; the kernel
+    // module drives its own continuations between two of its steps.
+    const packet = runStepKernelCore(
       allProjs,
       kernelInput,
       current,
       validator,
       10000
     );
-    while (packet.kind === 'continuation') {
-      packet = runStepKernelCore(
-        allProjs,
-        kernelInput,
-        current,
-        validator,
-        10000,
-        undefined,
-        packet.continuation,
-        packet.continuationProof
-      );
-    }
     const canonical = packet.result;
     const next = canonical.output;  // already extracted + denormalized by kernel core
     validator(next, 'runAlgorithmWithBridge.intermediate');

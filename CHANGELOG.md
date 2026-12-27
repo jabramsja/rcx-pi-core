@@ -4,6 +4,40 @@ This file is a selected historical changelog, not the complete current
 merge ledger. For live recent wave chronology, use `TASKS.md` plus
 `git log --oneline`.
 
+## 2026-12-27
+
+### Mu continuation custody: a continuation stays inside the JS kernel module (local Phase B; native delivery pending)
+
+- On dev, `_stepKernelCore` and the runner from
+  `_vmConfigTrust.makeStepKernelCoreRunner` (which `runAlgorithmWithBridge`
+  uses) handed callers each continuation together with a private proof that
+  compares identities only. A caller could change the continuation in place,
+  hand both back, and get another input's result: through the runner with
+  domain validation and canonical bundles and with algorithm validation, and
+  through `_stepKernelCore` with algorithm validation.
+- The proof now counts only on a call that carries the module-private VM-config
+  trust token, so only between two steps of the kernel module's own drivers,
+  which pass it only with the continuation that the previous step returned to
+  them. The runner drives its own continuations and returns the finished run;
+  `runAlgorithmWithBridge` takes that terminal packet instead of looping over
+  continuations. Every packet that leaves the module holds kind, result and
+  continuation, as Python's does, and a continuation that a caller has held
+  gets every check of a public resume. Results, termination reasons, step
+  counts, traces, error texts, exports and where the kernel replays the
+  binding between its own steps are as on dev. One driver loop moves from
+  `runAlgorithmWithBridge` into the kernel module; no other loop, recursion,
+  host builtin, inventory site or Python change is added.
+- New regressions in `test_kernel_run_result_contract.py` change a handed-out
+  continuation after its first and fifth step (another input's state, and the
+  input's value replaced in place), hand it back with everything the packet
+  held or with hand-made proofs, also as the argument that starts the runner,
+  and require refusal with dev's public-resume SECURITY error or the input's
+  own result; an untouched one that starts the runner ends with dev's result
+  in dev's number of steps. They also pin dev's untouched results, run
+  endings, replay counts and packet fields.
+  `test_execution_layer_truth_contract.py` keeps the public-resume refusal and
+  the untouched run alike in Python and JS.
+
 ## 2026-11-26
 
 ### Throughput R14: shared bounded validation (local Phase B; native delivery pending)
